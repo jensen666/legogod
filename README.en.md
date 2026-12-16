@@ -75,6 +75,7 @@ Open <http://127.0.0.1:8600>, enter a prompt (for example, "a medieval castle wi
 
 - If you only need the fast pipeline without rendering, use the basic install `python -m pip install -e .`.
 - Development and testing: `python -m pip install -e ".[pillow]"`, then `python -m pip install -r requirements-dev.txt`.
+- To restrict which models may be called, set `LEGOGOD_ALLOWED_MODELS` in `.env` (comma-separated list); leave it unset for no restriction.
 - For detailed steps and FAQ, see [Quick Start](docs/quickstart.md); for deployment and security, see [Deployment and Security](docs/deployment.md).
 - Chart-analysis tools install via `.[charts]`; real-browser E2E via `.[e2e-browser]` (both optional and not part of the default tests).
 
@@ -90,6 +91,14 @@ prompt → model planning and design (constrained JSON protocol)
 ```
 
 The model does the "thinking"; the program decides "can it be built". For the full description, see [How It Works](docs/architecture.md).
+
+Initial-draft shape-quality improvement is enabled by default: key geometric relations in the prompt (through openings/arches,
+enclosed courtyards left empty, crenellated tops, sloped roofs, thin sails/plates, taper/narrowing, splay, levels,
+overhang/droop/height, perimeter distribution, specified visible colors, etc.) are compiled into checkable geometry obligations
+and included in planning and first-draw prompts. After the first draft, they are checked automatically; a draft that fails is stored
+and corrected through numeric feedback, and later revisions that regress an already-passed feature are rejected with feedback.
+These are generic semantic rules: no prebuilt geometry keyed by case number or keyword, and no extra model stages, candidate count,
+revision quota, or time limit are added. Set `LEGOGOD_SHAPE_IMPROVE=off` to restore the old behavior.
 
 ## Web and Android
 

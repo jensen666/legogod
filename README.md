@@ -75,6 +75,7 @@ python -m legogod
 
 - 只跑快速链路、不需要渲染时，用基础安装 `python -m pip install -e .`。
 - 开发与测试：`python -m pip install -e ".[pillow]"` 后 `python -m pip install -r requirements-dev.txt`。
+- 需要限制可调用的模型时，在 `.env` 设置 `LEGOGOD_ALLOWED_MODELS`（逗号分隔清单）；不设置则不限制。
 - 详细步骤与常见问题见 [快速开始](docs/quickstart.md)；部署与安全见 [部署与安全](docs/deployment.md)。
 - 图表分析工具用 `.[charts]` 安装；真实浏览器 E2E 用 `.[e2e-browser]` 安装（均可选，不进入默认测试）。
 
@@ -90,6 +91,12 @@ python -m legogod
 ```
 
 模型负责"想"，程序负责"能不能拼"。完整说明见 [工作原理](docs/architecture.md)。
+
+默认启用初稿造型质量改进：先把需求中的关键几何关系（门洞/拱洞贯通、围合内院留空、顶部垛口、坡屋顶、
+薄帆薄板、收尖/收窄、外张、分层、外伸/下垂/高出、周向分布、指定颜色外露等）编译成可检查的几何义务，
+写进规划与首次造型提示词；首次画稿后自动检查，未通过时存草稿做数值级纠错，后续修订若让已通过的特征退化会被拒绝并反馈。
+它是通用语义规则，不按题号或关键词返回预制几何，也不新增模型阶段、候选数量、修订额度或时限；
+回退旧行为可设置 `LEGOGOD_SHAPE_IMPROVE=off`。
 
 ## Web 与 Android
 
