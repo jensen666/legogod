@@ -166,7 +166,7 @@ def format_review_message(ctx):
 def run_with_fallback(desc, interactive=False, log=None, cancel=None,
                       deadline_s=None, mode="fidelity", chat_fn=None,
                       review_fn=None, solve_fn=None, clock=time.monotonic,
-                      review_context=None):
+                      review_context=None, shape_route="A"):
     """Web 生成任务总编排：按模式单次执行；高保真硬失败时自动快速保底恰好一次。
 
     - mode == "fast"：单次轻量主链，不调用视觉评审、不触发自动保底；成功 outcome=fast_success，
@@ -188,7 +188,8 @@ def run_with_fallback(desc, interactive=False, log=None, cancel=None,
     t0 = clock()
     inherited_msg = format_review_message(review_context)
     attempt_kw = dict(interactive=interactive, cancel=cancel, chat_fn=chat_fn,
-                      review_fn=review_fn, solve_fn=solve_fn, clock=clock)
+                      review_fn=review_fn, solve_fn=solve_fn, clock=clock,
+                      shape_route=shape_route)
     if mode != "fidelity":
         res = run_generation(desc, mode=mode, deadline_s=deadline_s, log=log,
                              review_context=inherited_msg, **attempt_kw)

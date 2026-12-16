@@ -467,6 +467,16 @@ def _c_seating_arena(ctx, patterns):
 # ================================================================ G02 港口龙门吊
 @_check("g_legs_separate_min")
 def _c_legs_separate_min(ctx, patterns, n):
+    """分立足独立且落地：优先按部位整体 xz 投影分量（腿齐全独立）；
+
+    部位整体投影不足时，改按「落地层独立墩脚」统计：模型常把桥墩/塔腿做成
+    「共用落地底板 + 顶部连梁」的一体部位（如三孔桥的四组桥墩），整体 xz 投影
+    会被底板/连梁连成 1 块，但落地层仍有 n 个真实分立的墩脚。此时：
+      - 最低层只有 1 块且有更多层时，视为共用底板并逐层剥离（最多 2 层）；
+      - 落地层每个连通块必须向上延伸（不是单层脚垫）；
+      - 腿整体悬空（最低层不是 y=0）不适用该备选，仍判失败。
+    无真实分立墩柱（实心墙/整块底座）时落地层只有 1 块，仍失败。
+    """
     model = ctx["model"]
     hits, cells = _part_cells(model, patterns)
     if not hits:
@@ -475,13 +485,49 @@ def _c_legs_separate_min(ctx, patterns, n):
         return [f"腿部部位 {patterns} 缺少几何体素数据（boxes 为空）"]
     comps = _xz_components(cells)
     grounded = {(x, z) for (x, y, z) in cells if y == 0}
-    errors = []
-    if len(comps) < n:
-        errors.append(f"分立足不足：{len(comps)} < {n}（腿被合并/贴成整块，未真实分立）")
+    if len(comps) >= n:
+        ungrounded = [comp for comp in comps if not (comp & grounded)]
+        if ungrounded:
+            return [f"{len(ungrounded)} 条腿没有落到 y=0 地面（腿部悬空或未对齐）"]
+        return []
+    low_ok, low_detail = _grounded_leg_components(cells, n)
+    if low_ok:
+        return []
+    errors = [f"分立足不足：{len(comps)} < {n}（腿被合并/贴成整块，未真实分立）"]
+    if low_detail:
+        errors.append(f"落地层独立墩脚不足：{low_detail}")
     ungrounded = [comp for comp in comps if not (comp & grounded)]
     if ungrounded:
         errors.append(f"{len(ungrounded)} 条腿没有落到 y=0 地面（腿部悬空或未对齐）")
     return errors
+
+
+def _grounded_leg_components(cells, n):
+    """按落地层（必要时剥离共用底板）统计独立墩脚，返回 (是否满足, 明细)。"""
+    ys = sorted({c[1] for c in cells})
+    if not ys or ys[0] != 0:
+        return False, ""
+    details = []
+    for drop in range(0, 3):
+        low = ys[0] + drop
+        if low > ys[-1]:
+            break
+        plane = {(x, z) for (x, y, z) in cells if y == low}
+        comps = _xz_components({(x, low, z) for (x, z) in plane})
+        if len(comps) < n:
+            details.append(f"y={low} 层独立墩脚 {len(comps)} < {n}")
+            if len(comps) <= 1 and drop < 2:
+                continue  # 贯通整层的落地底板：剥离后继续看上一层墩脚
+            break
+        extending = sum(
+            1 for comp in comps
+            if any((x, yy, z) in cells for (x, z) in comp for yy in ys if yy > low))
+        if extending < len(comps):
+            details.append(f"y={low} 层 {len(comps) - extending} 个墩脚上方没有柱体"
+                           "（单层脚垫不算分立足）")
+            break
+        return True, ""
+    return False, "；".join(details)
 
 
 @_check("g_double_beam")

@@ -755,12 +755,32 @@ def _c_cigar_taper_min(ctx, patterns, min_length=10, min_elongation=2.0,
 
     判据：1) 长轴跨度 ≥min_length；2) 长轴/次轴跨度比 ≥min_elongation（细长而非方块）；
     3) 两端端面体素 ≤ 最大截面 ×max_end_ratio（两端收分，圆头/雪茄形）。
+
+    端部独立部位：模型常把尖艏/尖艉/艏/艉另立为独立部位，只检查船身主体会把
+    真实收尖轮廓漏掉。命中部位原判失败时，把「与主体真实相接、长轴方向超出主体端部、
+    且长轴长度不超过主体一半」的端部实体部位并入后再判；端部部件仍是方头或没有
+    真实收分时仍失败。
     """
     hits, cells = _part_cells_by_pattern(ctx["model"], patterns)
     if not hits:
         return [f"未找到部位 {patterns}（无法验证雪茄形）"]
     if not cells:
         return [f"部位 {patterns} 缺少几何体素数据"]
+    errors = _cigar_taper_errors(cells, min_length, min_elongation, max_end_ratio)
+    if not errors:
+        return []
+    merged = _merge_taper_endparts(ctx["model"], hits, cells)
+    if merged != cells:
+        merged_errors = _cigar_taper_errors(merged, min_length, min_elongation,
+                                            max_end_ratio)
+        if not merged_errors:
+            return []
+        errors = merged_errors
+    return errors
+
+
+def _cigar_taper_errors(cells, min_length, min_elongation, max_end_ratio):
+    """单组体素的雪茄形判定（长轴跨度、细长比、两端收分）。"""
     spans = sorted(((max(c[idx] for c in cells) - min(c[idx] for c in cells) + 1, idx)
                     for idx in (0, 1, 2)), reverse=True)
     long_span, long_idx = spans[0]
@@ -781,6 +801,39 @@ def _c_cigar_taper_min(ctx, patterns, min_length=10, min_elongation=2.0,
         errs.append(f"两端未收分（端面体素 {first}/{last} vs 最大截面 {mid}，"
                     f"比值 {max(first, last) / mid:.2f} > {max_end_ratio}）：不是雪茄形圆端")
     return errs
+
+
+def _merge_taper_endparts(model, hits, cells):
+    """把长轴端部独立部位并入雪茄形主体（只收端部小件，不收贯穿式甲板/舷墙）。
+
+    候选条件：未命中且非 surface 的实体部位；与主体体素 6-邻接；长轴跨度不超过
+    主体长轴跨度的一半；在长轴方向至少一端超出主体包围盒。
+    """
+    spans = sorted(((max(c[idx] for c in cells) - min(c[idx] for c in cells) + 1, idx)
+                    for idx in (0, 1, 2)), reverse=True)
+    long_span, long_idx = spans[0]
+    lo = min(c[long_idx] for c in cells)
+    hi = max(c[long_idx] for c in cells)
+    hit_ids = {id(part) for part in hits}
+    merged = set(cells)
+    for part in model.get("parts") or []:
+        if id(part) in hit_ids or (part.get("role") or "solid") == "surface":
+            continue
+        part_cells = _cells_of_part(part)
+        if not part_cells:
+            continue
+        part_span = max(c[long_idx] for c in part_cells) - min(c[long_idx] for c in part_cells) + 1
+        if part_span > long_span * 0.5:
+            continue
+        part_lo = min(c[long_idx] for c in part_cells)
+        part_hi = max(c[long_idx] for c in part_cells)
+        if part_lo >= lo and part_hi <= hi:
+            continue
+        contacts = sum(1 for c in part_cells for nb in _neighbors6(c) if nb in cells)
+        if contacts <= 0:
+            continue
+        merged |= part_cells
+    return merged
 
 
 @_check("s_curve_min")

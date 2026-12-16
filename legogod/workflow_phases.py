@@ -10,20 +10,52 @@ from . import draw_budget as dbudget
 from . import part_binding as pb
 from . import revision_hints as rh
 from . import revision_policy as rp
+from . import shape_improve
+from .workflow_draw import run_draw_phase  # noqa: F401 - 兼容导出
 from . import structure_candidates as sc
 from . import workflow_ops as wops
 from .agent import FIDELITY_PASS, support_distance_allowed, validate_design_syntax
 from .tiler_repair import analyze_disconnected
 
 
+def plan_and_draw(chain):
+    """规划 + 造型阶段编排（原 _Chain._plan_and_draw）。
+
+    候选路线（实验入口）只替换造型生成方式：plan 阶段共用，造型由路线模块生成并
+    交回同一套算子编译/部位绑定/突显门禁；其余流程（版本、视觉、求解、统一校验）完全共用。
+    """
+    if getattr(chain, "shape_route", "A") != "A":
+        from . import shape_experiment
+        if shape_experiment.run_candidate(chain):
+            chain._record_parts()
+            return
+    run_plan_phase(chain)
+    from .workflow import GenerationFailure, MAX_REDRAWS
+    args = run_draw_phase(chain, MAX_REDRAWS)
+    if chain.track == "ops":
+        chain._record_parts()
+        return
+    errs, warns = chain._bind_parts(args)
+    if not errs:
+        chain._record_parts()
+        return
+    chain.failures.append({"kind": "parts", "stage": "label", "errors": errs[:8]})
+    run_label_phase(chain, errs, warns, GenerationFailure)
+    chain._record_parts()
+
+
 def run_plan_phase(chain, intro=None):
     """执行 plan_design 规划阶段（允许最多一次 ask_user 追问）。"""
-    chain.begin_phase("plan", intro or (
+    guide = shape_improve.prepare_plan(chain)
+    base_intro = intro or (
         "阶段：plan_design。请先做规划（只规划不画图）：输出 {\"action\":\"plan_design\",\"args\":{…}}，"
         "必须包含 features、structure、grid、layers、estimatedVoxels 和 parts 部位清单"
         "（声明 id/name/required/source/role，source 抄需求原文；平面色点务必设 role=\"surface\"；"
         "整体材质、主色与大面积涂装分区是宿主立体部位的属性，不要声明成独立 surface 部位；"
-        "不要写 boxes 或 coreBoxes）。"))
+        "不要写 boxes 或 coreBoxes）。")
+    if guide:
+        base_intro += "\n\n" + guide
+    chain.begin_phase("plan", base_intro)
     while True:
         r = chain.model_turn({"plan_design", "ask_user"}, chain._check_plan_schema)
         if not r:
@@ -40,6 +72,7 @@ def run_plan_phase(chain, intro=None):
                            + "、".join(f"{p['id']}({p['name']})" for p in chain.parts_norm),
                    {"plan": {k: v for k, v in args.items() if k != "parts"},
                     "parts": [{k: p[k] for k in dc.PART_KEYS} for p in chain.parts_norm]})
+        shape_improve.after_plan(chain, args)
         return args
 
 
@@ -59,141 +92,6 @@ def _do_ask(chain, args):
         ans = "（用户不在线）请按常见合理比例与造型直接决定，不要再问。"
     chain.emit("answer", ans)
     chain.observe(f"用户回答：{ans}")
-
-
-def _note_draw_attempt(chain, t0, *, action, outcome, compiled=False, ops_n=0, voxels=0,
-                       gate_n=0, failed_parts=(), invalid_ops=(), signature=None,
-                       contract_n=None):
-    """记录一次 draw 实际请求的尝试结果（算子数/编译结果/门禁错误数/耗时，可观测性）。
-
-    contract_n 是候选稿的几何契约违规数（None=旧口径，不写键；动态预算据此判实质进展）。
-    """
-    entry = {
-        "attempt": len(chain.draw_attempts) + 1,
-        "request": chain.phase_requests, "action": action, "outcome": outcome,
-        "elapsedS": round(chain.clock() - t0, 1),
-        "compiled": compiled, "opCount": ops_n, "voxels": voxels,
-        "gateErrorCount": gate_n, "failedPartCount": len(set(failed_parts)),
-        "failedParts": sorted(set(failed_parts))[:8],
-        "invalidOpCount": len(set(invalid_ops)),
-        "invalidOps": sorted(set(invalid_ops), key=str)[:12],
-        "signature": signature,
-    }
-    if contract_n is not None:
-        entry["contractErrorCount"] = max(0, int(contract_n))
-    chain.draw_attempts.append(entry)
-
-
-def _note_candidate_attempt(chain, t0, action, outcome, draft_before):
-    """按「草稿是否更新为最新候选」记录一次候选尝试（编译失败/门禁失败/契约失败/接受）。"""
-    draft = chain.draft
-    if draft is not None and draft is not draft_before:
-        _note_draw_attempt(chain, t0, action=action, outcome=outcome, compiled=True,
-                           ops_n=len(draft["ops"]), voxels=draft["model"].get("totalVoxels", 0),
-                           gate_n=len(draft["gate_errors"]), failed_parts=draft["bad_part_ids"],
-                           contract_n=len(draft.get("contract_errors") or []),
-                           signature=draft["signature"])
-        return
-    fp = getattr(chain, "last_compile_reject", None)
-    if fp:
-        _note_draw_attempt(chain, t0, action=action, outcome="compile_retry", compiled=False,
-                           invalid_ops=fp.get("ops") or [],
-                           signature="compile:" + fp["digest"])
-    else:
-        # 配额超限/版本过期/重绘用尽等协议拒绝：不是编译结果，不得混记（评审 P2）
-        _note_draw_attempt(chain, t0, action=action, outcome="protocol_retry", compiled=False)
-
-
-def run_draw_phase(chain, max_redraws, intro=None):
-    """执行造型阶段：主推 save_design3 三维算子，兼容回退 save_design 二维画稿。
-
-    画图请求预算独立于通用阶段（workflow.MAX_DRAW_REQUESTS=3，复杂任务可放宽到 4）；
-    编译成功但门禁未过的候选保存为草稿 r000，优先 revise_ops(r000) 局部纠错；
-    请求耗尽而草稿仍未过门禁时，按既有规则带门禁记录降级。
-    """
-    from . import workflow as wf  # 循环依赖：仅取预算常量与结构化失败异常
-    chain.max_redraws = max_redraws  # 草稿反馈里的重绘提示读真实余量
-    parts_txt = "、".join(f"{p['id']}（{p['name']}）" for p in (chain.parts_norm or []))
-    chain.begin_phase("draw", intro or (
-        f"阶段：造型。网格严格 {chain.plan['grid']['w']}×{chain.plan['grid']['d']}、"
-        f"恰好 {chain.plan['layers']} 层，逐条落实 {len(chain.plan.get('features') or [])} 条特征。"
-        "**首选输出三维构造算子** {\"action\":\"save_design3\",\"args\":{…}}；"
-        "无法使用算子时才降级为二维画稿 {\"action\":\"save_design\",\"args\":{…}}。"
-        f"规划里的部位 id 只能用这些：{parts_txt}。"))
-    while True:
-        t0 = chain.clock()
-        try:
-            r = chain.model_turn(wops.draw_allowed_actions(chain),
-                                 lambda a, act: wops.check_draw_schema(chain, a, act),
-                                 reasoning_effort="low",
-                                 request_limit=dbudget.draw_request_limit(
-                                     chain, wf.MAX_DRAW_REQUESTS))
-        except Exception as gf:  # noqa: BLE001 - 仅识别预算耗尽后降级，其余原样上抛
-            from .workflow import GenerationFailure
-            if isinstance(gf, GenerationFailure) and gf.kind == "protocol" and chain.draft is not None:
-                draft = chain.best_draft or chain.draft
-                chain.emit("info", "draw 纠错预算用尽，候选草稿带门禁/契约记录降级继续"
-                           "（使用历史最佳草稿：门禁错误 "
-                           f"{len(draft['gate_errors'])} 项、契约违规 "
-                           f"{len(draft.get('contract_errors') or [])} 项，当前草稿 "
-                           f"{len(chain.draft['gate_errors'])} 项）")
-                wops.promote_candidate(
-                    chain, draft["model"],
-                    {"assign": draft["assign"], "parts": draft["parts_norm"]},
-                    draft["ops"], draft["default_part"],
-                    degraded_gate_errs=draft["gate_errors"])
-                return None
-            raise
-        if not r:
-            _note_draw_attempt(chain, t0, action=None, outcome="protocol_retry")
-            continue
-        action, args = r
-        chain.last_compile_reject = None  # 仅本次尝试的编译失败才计入尝试签名
-        draft_before = chain.draft
-        if action == "revise_ops":
-            if wops.apply_draft_revision(chain, args):
-                _note_draw_attempt(chain, t0, action=action, outcome="accepted", compiled=True,
-                                   ops_n=len(chain.ops or []), voxels=chain.model.get("totalVoxels", 0),
-                                   contract_n=0)
-                return args
-            _note_candidate_attempt(chain, t0, action, "draft", draft_before)
-            continue
-        if action == "save_design3":
-            if chain.draft is not None:
-                if chain.redraws >= max_redraws:
-                    chain.record_protocol_error("redraw_exhausted", "门禁失败后的完整重绘机会已用尽")
-                    chain.observe("门禁失败后的完整重绘机会（每任务 1 次）已用尽：请基于当前草稿输出 "
-                                  "revise_ops(r000) 局部纠错，完整 save_design3 不再受理。")
-                    _note_draw_attempt(chain, t0, action=action, outcome="redraw_rejected")
-                    continue
-                chain.redraws += 1
-            if wops.accept_design3(chain, args, max_redraws):
-                _note_draw_attempt(chain, t0, action=action, outcome="accepted", compiled=True,
-                                   ops_n=len(chain.ops or []), voxels=chain.model.get("totalVoxels", 0),
-                                   contract_n=0)
-                return args
-            _note_candidate_attempt(chain, t0, action, "draft", draft_before)
-            continue
-        # save_design 二维画稿兼容回退（存在草稿时 allowed_actions 已排除该通道）
-        errs, model, warns = validate_design_syntax(args)
-        if errs:
-            _note_draw_attempt(chain, t0, action=action, outcome="protocol_retry")
-            continue
-        for w in warns:
-            chain.emit("error", "⚠ " + w)
-        chain.track = "ascii"
-        chain.design_meta = {"name": str(args.get("name") or "乐高模型"),
-                             "slug": model["slug"], "notes": str(args.get("notes") or ""),
-                             "features": model["features"]}
-        chain.layers = [{"module": L["module"][0], "color": L.get("color"),
-                         "rows": L["rows"], "colorRows": L.get("colorRows")}
-                        for L in model["layers"]]
-        chain.model = model
-        _note_draw_attempt(chain, t0, action=action, outcome="accepted", compiled=True,
-                           ops_n=0, voxels=model["totalVoxels"])
-        chain.emit("design", f"{model['name']} 设计：{model['grid']['w']}×{model['grid']['d']}×{len(model['layers'])}",
-                   {"design": model, "slug": model["slug"]})
-        return args
 
 
 def run_label_phase(chain, errs, warns, failure_cls):
@@ -484,6 +382,20 @@ def apply_revision(chain, cls, failure, budgets, gate_s, max_geo_ops, max_color_
                 chain.record_protocol_error("patch_parts", berrs[0])
                 chain.observe("补丁后的设计破坏了部位契约：\n- " + "\n- ".join(berrs[:8]))
                 continue
+            # 需求特征保留：逐格补丁同样不得让已通过义务退化
+            regs, _b, after_r = shape_improve.revision_regression(
+                chain, new_model, new_assign, bound["parts"])
+            if regs:
+                msg = shape_improve.regression_text(chain, regs, base_rev, hint="逐格补丁")
+                chain.record_rejection("shape_retention", msg[:240],
+                                       part_ids=[str(r.get("id") or r) for r in regs][:8])
+                chain.observe(msg)
+                continue
+            if after_r is not None:
+                chain.shape_quality = after_r
+                shape_improve.record_check(
+                    chain, "revise", after_r, new_model,
+                    hard_failed=shape_improve.hard_failures(chain, after_r))
             chain.counts[count_key] += 1
             chain.layers = [{"module": L["module"][0], "color": L.get("color"),
                              "rows": L["rows"], "colorRows": L.get("colorRows")}

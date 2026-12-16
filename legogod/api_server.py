@@ -1,4 +1,4 @@
-﻿# ============================================================
+# ============================================================
 # API 传输层：
 # HTTP 方法、路由分发、有界请求体消费、响应与 CORS、静态与产物路由委托。
 #
@@ -20,6 +20,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import api_contract as contract
+from . import experiment_env as obs
 from .api_contract import API_VERSION, API_VERSION_HEADER, REQUEST_ID_HEADER
 from .artifact_service import DEFAULT_MIME, read_bytes, read_static
 from .job_errors import JobServiceError
@@ -241,7 +242,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         desc = payload.get("desc", "")
         mode = str(payload.get("mode", "fidelity"))
         try:
-            self._json(self.SERVICE.create_job(desc, mode))
+            if obs.experiment_enabled():
+                # 造型路线实验入口：仅实验开启时读取实验请求头；关闭时不读、不改变响应
+                route = (self.headers.get(obs.ROUTE_HEADER) or "").strip() or None
+                self._json(self.SERVICE.create_job(desc, mode, shape_route=route))
+            else:
+                self._json(self.SERVICE.create_job(desc, mode))
         except JobServiceError as e:
             self._error(e.status, e.message, e.code)
 

@@ -427,8 +427,26 @@ def try_candidates(chain, cls, failure):
                     _now() - started)
             _emit(chain, "info", f"结构候选未接受（模型空间 {candidate['family']}）：{reason}")
             continue
+        # 需求特征保留：结构补丁只应补支撑/连接，不得抹掉已通过的需求几何义务
+        after_shape = None
+        try:
+            from . import shape_improve
+            regs, _before_shape, after_shape = shape_improve.revision_regression(
+                chain, built["model"], built["assignment"], built["parts"])
+        except Exception:  # noqa: BLE001 - 检查异常不阻断既有候选验收
+            regs = []
+        if regs:
+            detail = "、".join(str(r.get("label") or r.get("id") or r) for r in regs[:4])
+            reason = f"shape_regressed:{detail}"[:200]
+            _record(state, cls, failure, "model", candidate["family"], "rejected", reason,
+                    _now() - started)
+            _emit(chain, "info", f"结构候选未接受（模型空间 {candidate['family']}）："
+                                 f"会抹掉已通过的需求特征（{detail}）")
+            continue
         if cls == "class1":
             _commit_model(chain, built, "结构候选（模型空间，class1 预检已重跑）")
+            if after_shape is not None:
+                chain.shape_quality = after_shape
             _record(state, cls, failure, "model", candidate["family"], "accepted", None,
                     _now() - started)
             _emit(chain, "info", f"结构候选接受（模型空间 {candidate['family']}）："
@@ -438,6 +456,8 @@ def try_candidates(chain, cls, failure):
         sol, reason = _solve(chain, built["model"], deadline)
         if sol is not None:
             _commit_model(chain, built, "结构候选（模型空间 + 真实求解，统一校验通过）")
+            if after_shape is not None:
+                chain.shape_quality = after_shape
             _record(state, cls, failure, "model", candidate["family"], "accepted", None,
                     _now() - started)
             _emit(chain, "info", f"结构候选救回（模型空间 {candidate['family']}）：真实求解通过统一校验")

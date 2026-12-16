@@ -15,6 +15,7 @@ from . import draw_budget as dbudget
 from . import fallback as fb
 from . import llm
 from . import part_binding as pb
+from . import run_observability as obs
 from . import tiler
 from . import workflow_artifacts as wa
 from . import workflow_log as wl
@@ -89,6 +90,14 @@ class _Chain:
         self.last_rejection = None
         self.draw_attempts = []     # 每次 draw 实际请求的算子数/编译结果/门禁错误数/耗时
         self.draw_dynamic = None    # 最近一次动态第 4 次请求判定明细
+        self.first_draw = None      # 首次画稿取证摘要（run 记录 firstDraw）
+        self.first_draw_path = None
+        self.first_draw_started = False
+        self.first_draw_attempted = False
+        self.shape_obligations = []  # 需求几何义务（LEGOGOD_SHAPE_IMPROVE 开启时编译）
+        self.shape_plan_gaps = []    # 规划未覆盖的义务（仅提示）
+        self.obligation_checks = []  # 画稿/修订的义务检查记录（诊断用）
+        self.shape_quality = None    # 最近一次通过/接受的义务检查结果
         self.contract_checks = []   # 几何契约检查记录（默认关，启用后每次检查落一条）
         self.last_compile_reject = None
         self.draft = None           # 编译通过但门禁未过的候选草稿（r000 基线）
@@ -354,20 +363,6 @@ class _Chain:
         self.parts_norm = bound["parts"]
         return [], warns
 
-    def _plan_and_draw(self):
-        wph.run_plan_phase(self)
-        args = wph.run_draw_phase(self, MAX_REDRAWS)
-        if self.track == "ops":
-            self._record_parts()
-            return
-        errs, warns = self._bind_parts(args)
-        if not errs:
-            self._record_parts()
-            return
-        self.failures.append({"kind": "parts", "stage": "label", "errors": errs[:8]})
-        wph.run_label_phase(self, errs, warns, GenerationFailure)
-        self._record_parts()
-
     def _record_parts(self):
         self.model["parts"] = [{
             "id": p["id"], "name": p["name"], "required": p["required"], "source": p["source"],
@@ -443,7 +438,7 @@ class _Chain:
 
     def run(self):
         try:
-            self._plan_and_draw()
+            wph.plan_and_draw(self)
             self._version_design(note="部位绑定通过")
             kept = fb.run_front_order(self)  # D.2 前置顺序：视觉前只读预检/class1（不冻结核心）
             if kept:
@@ -463,12 +458,14 @@ class _Chain:
 
 def run_generation(desc, interactive=False, log=None, cancel=None, deadline_s=TOTAL_BUDGET_S,
                    mode="fast", chat_fn=None, review_fn=None, solve_fn=None, clock=time.monotonic,
-                   review_context=None):
+                   review_context=None, shape_route="A"):
     """固定生成主链。review_context 只注入手动重试；自动快速保底不传，始终全新运行。"""
     cancel = cancel or threading.Event()
+    llm.usage_reset()
     chain = _Chain(desc, mode=mode, log=log, cancel=cancel, clock=clock,
                    deadline_s=deadline_s, chat_fn=chat_fn, review_fn=review_fn,
                    solve_fn=solve_fn, interactive=interactive, review_context=review_context)
+    chain.shape_route = obs.resolve_route(shape_route) or obs.DEFAULT_ROUTE
     result = {"ok": False, "error": None, "mode": mode, "run_id": chain.run_id, "deadline_s": deadline_s}
     status = "error"
     try:

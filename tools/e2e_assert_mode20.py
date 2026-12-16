@@ -41,6 +41,7 @@ from tools.e2e_assert import (  # noqa: E402
 from tools.e2e_assert_20 import (  # noqa: E402
     _CHECKS as GENERIC_CHECKS, SLOPE_CHARS, TARGET_RATIO_MIN, _part_cells_by_pattern,
     _part_counts, _require_parts, _slope_count, _solid, _span_on_axes, _target_blocks,
+    _cells_of_part,
     assert_generic,
 )
 from tools.e2e_assert_g import G_CHECKS  # noqa: E402  成熟几何原语只读复用
@@ -470,7 +471,13 @@ def _c_part_above_ref(ctx, patterns, ref_patterns, min_gap=1):
 
 @_mcheck("part_below_ref")
 def _c_part_below_ref(ctx, patterns, ref_patterns, min_gap=1):
-    """指定部位质心低于参照部位质心 min_gap 层（下垂/下挂特征）。"""
+    """指定部位位于参照部位下方（下垂/下挂特征）。
+
+    主判据：部位质心低于参照质心 min_gap 层（短小下垂件，如垂耳）。
+    备选判据：部位最低层比参照最低层低 >= max(min_gap, 2) 层——用于「长鼻子向下垂」
+    这类 L 形长件：主体从头部前上方伸出、质心与头部接近，但鼻尖真实下垂数层。
+    该备选不会让「整体上翘、只与参照同层」的耳朵通过（底部差 < 2 层）。
+    """
     hits, cells = _cells(ctx, patterns)
     ref_hits, ref_cells = _cells(ctx, ref_patterns)
     if not hits:
@@ -480,9 +487,14 @@ def _c_part_below_ref(ctx, patterns, ref_patterns, min_gap=1):
     if not cells or not ref_cells:
         return [f"部位 {patterns}/{ref_patterns} 缺少几何体素数据"]
     gap = _centroid(ref_cells)[1] - _centroid(cells)[1]
-    return [] if gap >= float(min_gap) else [
-        f"部位 {patterns} 质心 y 未低于 {ref_patterns}：差 {gap:.1f} < {min_gap}"
-        f"（没有下垂/下挂姿态）"]
+    if gap >= float(min_gap):
+        return []
+    low_gap = min(c[1] for c in ref_cells) - min(c[1] for c in cells)
+    if low_gap >= max(float(min_gap), 2.0):
+        return []
+    return [f"部位 {patterns} 未低于 {ref_patterns}：质心差 {gap:.1f} < {min_gap}、"
+            f"最低层差 {low_gap} < {max(float(min_gap), 2.0):.0f}"
+            f"（没有下垂/下挂姿态）"]
 
 
 @_mcheck("tapered_parts_min")
@@ -607,15 +619,63 @@ def _c_part_extends_beyond(ctx, patterns, ref_patterns, axis="xz", min_overhang=
 def _c_crenellated_top_min(ctx, patterns, min_notches=2, min_depth=1):
     """顶部垛口：顶部沿水平方向出现 >=min_notches 组高点（垛）且高点之间有低凹（口）。
 
-    逐列取命中部位的最高 y 得到顶部剖面：连续等高段为若干组「凸起」，剖面下降
-    >=min_depth 处为「凹口」；组数与凹口都达标才算「两组凹凸垛口」，平顶不算。
+    判据 A（一维剖面）：逐列取部位最高 y 得到顶部剖面，连续等高段为若干组「凸起」，
+    剖面下降 >=min_depth 处为「凹口」；组数与凹口都达标才算垛口，平顶不算。
+    判据 B（顶面凸起组）：对方形塔楼/城墙这类「沿周界一圈的垛口」，一维投影会把
+    一圈齿状垛口糊成连续一条；此时按顶面（最高 y 层）的 xz 4-连通块数 >=min_notches
+    且存在低凹（有列的最高 y <= top - min_depth）判定。
+    两判据任一成立即可；两条都不成立仍判失败（普通平顶、整圈女儿墙不算）。
+
+    独立部位并入：模型常把「顶部垛口」另立为独立部位（如 battlements），只检查
+    塔身/城墙会漏判。命中部位原判失败时，把「与命中部位真实相接、最低层不低于命中
+    部位最高层、主色属于命中部位配色」的独立实体部位并入顶部剖面后再判；普通平顶
+    即使带同色顶板也不会出现凹凸，不因此通过。
     """
     hits, cells = _cells(ctx, patterns)
     if not hits:
         return [f"未找到部位 {patterns}（无法验证顶部垛口）"]
     if not cells:
         return [f"部位 {patterns} 缺少几何体素数据（boxes 为空）"]
+    ok, detail = _crenel_ok(cells, min_notches, min_depth)
+    if ok:
+        return []
+    attachments = _crenel_top_attachments(ctx, hits, cells)
+    if attachments:
+        merged = set(cells)
+        names = []
+        for part, part_cells in attachments:
+            merged |= part_cells
+            names.append(str(part.get("id") or part.get("name")))
+        merged_ok, merged_detail = _crenel_ok(merged, min_notches, min_depth)
+        if merged_ok:
+            return []
+        detail = f"{detail}；并入顶部独立部位 {names} 后仍不足（{merged_detail}）"
+    return [f"顶部垛口不足：需要 >= {min_notches} 组凹凸且至少一处低凹（{detail}）；"
+            f"平顶/无垛口不算"]
+
+
+def _neighbor6(cell):
+    """6 邻接邻居。"""
+    x, y, z = cell
+    return ((x + 1, y, z), (x - 1, y, z), (x, y + 1, z),
+            (x, y - 1, z), (x, y, z + 1), (x, y, z - 1))
+
+
+def _plane_components_2d(plane):
+    """{(x, z)} 的 4-连通分组，返回 [set((x, z))]。"""
+    return _components_xz({(x, 0, z) for (x, z) in plane})
+
+
+def _colors_of(ctx, cells):
+    """给定实体格中出现过的逐体素颜色字符集合。"""
+    colored = ctx.get("colored") or {}
+    return {colored[c] for c in cells if colored.get(c)}
+
+
+def _crenel_ok(cells, min_notches, min_depth):
+    """垛口双判据：返回 (是否通过, 明细文本)。"""
     detail = []
+    dip_axes = 0
     for axis in ("x", "z"):
         profile = {}
         for (x, y, z) in cells:
@@ -635,11 +695,51 @@ def _c_crenellated_top_min(ctx, patterns, min_notches=2, min_depth=1):
                 runs += 1
             prev_top = is_top
         dips = sum(1 for value in values if value <= top - int(min_depth))
+        if dips >= 1:
+            dip_axes += 1
         if runs >= int(min_notches) and dips >= 1:
-            return []
+            return True, ""
         detail.append(f"轴 {axis}：凸起 {runs} 组、低凹 {dips} 处")
-    return [f"顶部垛口不足：需要 >= {min_notches} 组凹凸且至少一处低凹（{detail}）；"
-            f"平顶/无垛口不算"]
+    # 判据 B：顶面凸起组（方形塔楼/城墙周界垛口的二维证据）
+    top = max(c[1] for c in cells)
+    top_plane = {(c[0], c[2]) for c in cells if c[1] == top}
+    top_groups = _plane_components_2d(top_plane)
+    if len(top_groups) >= int(min_notches) and dip_axes >= 1:
+        return True, ""
+    detail.append(f"顶面凸起组 {len(top_groups)} 组（需 >= {min_notches} 且存在低凹）")
+    return False, "；".join(detail)
+
+
+def _crenel_top_attachments(ctx, hits, cells):
+    """顶部独立垛口部位候选：与命中部位相接、位于其顶部之上、主色与命中部位兼容。
+
+    只并入「最低层不低于命中部位最高层」的顶部附加件，避免把角楼/腰线等贯穿主体
+    的高大结构并进来伪造顶部凹凸；主色必须出现在命中部位配色中（无配色信息时按
+    几何相接处理）。
+    """
+    model = ctx.get("model") or {}
+    if not cells:
+        return []
+    top = max(c[1] for c in cells)
+    hit_ids = {id(part) for part in hits}
+    hit_colors = _colors_of(ctx, cells)
+    attachments = []
+    for part in model.get("parts") or []:
+        if id(part) in hit_ids or (part.get("role") or "solid") == "surface":
+            continue
+        part_cells = _cells_of_part(part)
+        if not part_cells:
+            continue
+        if min(c[1] for c in part_cells) < top:
+            continue
+        contacts = sum(1 for c in part_cells for nb in _neighbor6(c) if nb in cells)
+        if contacts <= 0:
+            continue
+        cand_color = _dominant_color(ctx, part_cells)
+        if cand_color and hit_colors and cand_color not in hit_colors:
+            continue
+        attachments.append((part, part_cells))
+    return attachments
 
 
 def _through_runs(ctx, struct, axis, min_height, min_lintel):
@@ -734,22 +834,58 @@ def _c_negative_space_passages_min(ctx, patterns, axis="auto", min_count=2,
 
 @_mcheck("thin_plate_min")
 def _c_thin_plate_min(ctx, patterns, min_span=3, max_thickness=2):
-    """薄面/薄帆：最大跨度 >=min_span 且最小维度 <=max_thickness（真实薄板，非厚实心块）。"""
+    """薄面/薄帆：最大跨度 >=min_span 且最小维度 <=max_thickness（真实薄板，非厚实心块）。
+
+    多片帆通常各立一个部位（前/主/后帆），并集包围盒三轴跨度会同时变大，按整体
+    求「最薄维度」会把 1 格厚的多片薄帆误判成「8 格厚实心块」。因此：整体不满足时，
+    按 3D 连通块逐片判定——所有主块（体量 >= 最大块 10%）都必须满足薄面条件；
+    其中任一片是厚块/细条仍判失败。
+    """
     hits, cells = _cells(ctx, patterns)
     if not hits:
         return [f"未找到部位 {patterns}（薄面特征缺失）"]
     if not cells:
         return [f"部位 {patterns} 缺少几何体素数据（boxes 为空）"]
+    overall = _thin_plate_errors(cells, min_span, max_thickness)
+    if not overall:
+        return []
+    comps = sorted(_components_3d(cells), key=len, reverse=True)
+    largest = len(comps[0]) if comps else 0
+    threshold = max(2, int(largest * 0.1))
+    mains = [comp for comp in comps if len(comp) >= threshold]
+    bad = []
+    for comp in mains:
+        errs = _thin_plate_errors(comp, min_span, max_thickness)
+        if errs:
+            bad.append((sorted(_spans_of(comp), reverse=True), errs))
+    if mains and not bad:
+        return []
+    if bad:
+        detail = "；".join(f"块跨度{spans}：{'、'.join(errs)}" for spans, errs in bad[:4])
+        return [f"部位 {patterns} 存在厚实心/细条块：{detail}"
+                f"（多片薄帆需逐片满足最薄维度 <= {max_thickness}）"]
+    return [f"部位 {patterns} 薄面特征不足：" + "、".join(overall)]
+
+
+def _spans_of(cells):
+    """三轴跨度元组 (x, y, z)。"""
+    return tuple(_span(cells, axis) for axis in ("x", "y", "z"))
+
+
+def _thin_plate_errors(cells, min_span, max_thickness):
+    """单块薄面判定：返回错误列表（空表示通过）。"""
+    if not cells:
+        return ["没有几何体素"]
     spans = sorted((_span(cells, axis), axis) for axis in ("x", "y", "z"))
     long_span, mid_span, thin = spans[2][0], spans[1][0], spans[0][0]
     errs = []
     if long_span < int(min_span):
-        errs.append(f"部位 {patterns} 最大跨度 {long_span} < {min_span}（薄面尺寸不足）")
+        errs.append(f"最大跨度 {long_span} < {min_span}（薄面尺寸不足）")
     if thin > int(max_thickness):
-        errs.append(f"部位 {patterns} 最薄维度 {thin} > {max_thickness}"
+        errs.append(f"最薄维度 {thin} > {max_thickness}"
                     f"（是厚实心块，不是可辨的薄面/薄帆）")
     if mid_span < 2 and long_span >= int(min_span):
-        errs.append(f"部位 {patterns} 第二跨度 {mid_span} < 2（细条不能算薄面）")
+        errs.append(f"第二跨度 {mid_span} < 2（细条不能算薄面）")
     return errs
 
 

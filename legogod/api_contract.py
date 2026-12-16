@@ -25,6 +25,7 @@ HISTORY_MAX_PAGE_SIZE = 100
 ERROR_UNKNOWN_JOB = "unknown_job"
 ERROR_EMPTY_DESC = "empty_desc"
 ERROR_INVALID_MODE = "invalid_mode"
+ERROR_INVALID_ROUTE = "invalid_route"
 ERROR_MISSING_DESC = "missing_desc"
 ERROR_JOB_RUNNING = "job_running"
 ERROR_INVALID_PARAMS = "invalid_params"
@@ -132,7 +133,7 @@ def job_summary(job):
     grid = result.get("grid") if isinstance(result.get("grid"), dict) else None
     layers = result.get("layers") if isinstance(result.get("layers"), int) else None
     record = result.get("run_record") if isinstance(result.get("run_record"), dict) else {}
-    return {"id": job.get("id"), "status": job.get("status"), "name": result.get("name"),
+    row = {"id": job.get("id"), "status": job.get("status"), "name": result.get("name"),
             "slug": result.get("slug"), "pieces": result.get("pieces"),
             "desc": job.get("desc") or record.get("desc"),
             "error": result.get("error"), "mode": job_mode(job),
@@ -140,6 +141,9 @@ def job_summary(job):
             "outcome": job_outcome(job), "outcomeSource": job_outcome_source(job),
             "startedAt": job.get("startedAt"),
             "grid": grid, "layers": layers, "colors": color_distribution(result)}
+    if job.get("shapeRoute"):
+        row["shapeRoute"] = job.get("shapeRoute")
+    return row
 
 
 def job_summaries(jobs):
@@ -176,6 +180,8 @@ def job_detail(job, job_id=None):
             "mode": job_mode(job), "modeSource": job_mode_source(job),
             "outcome": job_outcome(job), "outcomeSource": job_outcome_source(job),
             "retryOf": job.get("retryOf")}
+    if job.get("shapeRoute"):
+        body["shapeRoute"] = job.get("shapeRoute")
     body.update(public_view(job))
     return body
 
@@ -235,9 +241,12 @@ def _row_matches(row, q, statuses, outcomes):
     return True
 
 
-def create_job_response(job_id, mode):
-    """POST /api/build 与 /api/retry 的成功响应。"""
-    return {"id": job_id, "mode": mode}
+def create_job_response(job_id, mode, shape_route=None):
+    """POST /api/build 与 /api/retry 的成功响应（实验入口开启时附 shapeRoute）。"""
+    body = {"id": job_id, "mode": mode}
+    if shape_route:
+        body["shapeRoute"] = shape_route
+    return body
 
 
 def cancel_response():

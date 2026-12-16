@@ -11,6 +11,7 @@ import time
 import uuid
 
 from . import api_contract as contract
+from . import experiment_env as obs
 from .fallback import review_context_from_result, run_with_fallback
 from .job_errors import JobServiceError
 from .job_feed import apply_event, color_snapshots, fill_missing_colors, fresh_feed
@@ -18,7 +19,8 @@ from .job_feed import apply_event, color_snapshots, fill_missing_colors, fresh_f
 JOB_MODES = ("fast", "fidelity")
 DEFAULT_MODE = "fidelity"   # API 缺省语义（仅为兼容既有调用方）
 DETAIL_FIELDS = ("id", "status", "live", "logs", "result", "desc", "startedAt",
-                 "mode", "retryOf", "design", "progress", "stage", "views", "thinking")
+                 "mode", "retryOf", "design", "progress", "stage", "views", "thinking",
+                 "shapeRoute")
 
 __all__ = ["JOB_MODES", "DEFAULT_MODE", "JobService", "JobServiceError"]
 
@@ -32,18 +34,30 @@ class JobService:
         self.artifacts_dir = artifacts_dir or getattr(store, "artifacts_dir", None)
 
     # ---------- 对外接口 ----------
-    def create_job(self, desc, mode=DEFAULT_MODE):
-        """新建任务并启动后台 worker；返回 {"id","mode"}。空描述/非法模式拒绝。"""
+    def create_job(self, desc, mode=DEFAULT_MODE, shape_route=None):
+        """新建任务并启动后台 worker；返回 {"id","mode"}（实验入口开启时附 shapeRoute）。
+
+        造型路线只在实验入口（LEGOGOD_SHAPE_EXPERIMENT=1）开启时生效：请求头穿过来的
+        shape_route 非法值 400；未给则用服务端默认路线（缺省 A=现有算子）。实验关闭时
+        完全忽略 shape_route，生产行为与响应保持原样。
+        """
         mode = str(mode or "").strip() or DEFAULT_MODE
         if mode not in JOB_MODES:
             raise JobServiceError("mode 只能是 fast 或 fidelity",
                                   contract.ERROR_INVALID_MODE, 400)
+        route = None
+        if obs.experiment_enabled():
+            try:
+                route = obs.resolve_route(shape_route) or obs.default_route()
+            except ValueError as e:
+                raise JobServiceError(str(e), contract.ERROR_INVALID_ROUTE, 400)
         text = str(desc or "").strip()
         if not text:
             raise JobServiceError("desc 不能为空", contract.ERROR_EMPTY_DESC, 400)
-        job_id = self._start_job(text, mode=mode)
-        print(f"[job_service] 创建任务 {job_id} mode={mode}", flush=True)
-        return contract.create_job_response(job_id, mode)
+        job_id = self._start_job(text, mode=mode, shape_route=route)
+        print(f"[job_service] 创建任务 {job_id} mode={mode}"
+              + (f" shapeRoute={route}" if route else ""), flush=True)
+        return contract.create_job_response(job_id, mode, route)
 
     def get_job(self, job_id):
         """单任务详情 DTO；不存在返回 None。锁内只抄顶层快照，IO 与序列化在锁外。"""
@@ -108,19 +122,25 @@ class JobService:
         mode = contract.job_mode(original)
         result = original.get("result") if isinstance(original.get("result"), dict) else {}
         review_context = review_context_from_result(result)
+        route = None
+        if obs.experiment_enabled():
+            route = original.get("shapeRoute") or obs.default_route()
         new_id = self._start_job(desc, mode=mode, retry_of=job_id,
-                                 review_context=review_context)
+                                 review_context=review_context, shape_route=route)
         print(f"[job_service] 重试任务 {job_id} -> {new_id} mode={mode}", flush=True)
-        return contract.create_job_response(new_id, mode)
+        return contract.create_job_response(new_id, mode, route)
 
     # ---------- worker 生命周期 ----------
-    def _start_job(self, desc, mode=DEFAULT_MODE, retry_of=None, review_context=None):
+    def _start_job(self, desc, mode=DEFAULT_MODE, retry_of=None, review_context=None,
+                   shape_route=None):
         """创建任务记录并启动后台线程（并发生成，每任务独立线程与取消事件）。"""
         job_id = uuid.uuid4().hex[:8]
         job = {"id": job_id, "status": "running", "logs": [], "live": None, "result": None,
                "desc": desc, "mode": mode, "retryOf": retry_of,
                "reviewContext": review_context,
                "startedAt": round(time.time(), 3), "cancel": threading.Event(), **fresh_feed()}
+        if shape_route:
+            job["shapeRoute"] = shape_route
         with self.store.lock:
             self.store.put_locked(job_id, job)
             self.store.trim_locked()
@@ -134,10 +154,11 @@ class JobService:
         terminal_status = None
         try:
             try:
+                route_kw = {"shape_route": job["shapeRoute"]} if job.get("shapeRoute") else {}
                 result = self.runner(job["desc"], interactive=False, log=self._event_callback(job),
                                      cancel=job["cancel"],
                                      mode=job.get("mode") or DEFAULT_MODE,
-                                     review_context=job.get("reviewContext"))
+                                     review_context=job.get("reviewContext"), **route_kw)
                 returned = True
             except Exception as e:  # noqa: BLE001 - 内部异常转任务失败，不让线程静默死掉
                 error = e

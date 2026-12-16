@@ -19,9 +19,9 @@ from . import geometry_contract as gc
 from . import part_binding as pb
 from . import part_gate
 from . import revision_policy as rp
+from . import shape_improve
 from . import voxel_ops as vo
-from .agent import (MAX_LAYERS, MAX_REVISE_COLOR_OPS, MAX_REVISE_OPS, MAX_VOX, MAX_WD,
-                    validate_design_syntax)
+from .agent import MAX_REVISE_COLOR_OPS, MAX_REVISE_OPS, validate_design_syntax
 
 DRAFT_BASE_REVISION = "r000"   # 草稿基线：尚未成为正式版本的候选稿
 
@@ -58,157 +58,13 @@ def _draft_contract_feedback(chain, draft):
     chain.observe(gc.rejection_text(draft.get("contract_errors") or [], DRAFT_BASE_REVISION))
 
 
-def check_plan_schema(chain, args):
-    """校验 plan_design 阶段的规划结构与部位声明。"""
-    if not isinstance(args, dict):
-        return ["args 必须是对象"]
-    errs = []
-    feats = [str(f).strip() for f in (args.get("features") or []) if str(f).strip()]
-    if not feats:
-        errs.append("features 几何特征清单缺失")
-    g = args.get("grid") if isinstance(args.get("grid"), dict) else {}
-    try:
-        gw, gd = int(g.get("w")), int(g.get("d"))
-    except (TypeError, ValueError):
-        gw = gd = 0
-    try:
-        layers_n = int(args.get("layers"))
-    except (TypeError, ValueError):
-        layers_n = 0
-    try:
-        est = int(args.get("estimatedVoxels"))
-    except (TypeError, ValueError):
-        est = 0
-    if not (2 <= gw <= MAX_WD and 2 <= gd <= MAX_WD):
-        errs.append(f"grid {gw}x{gd} 不合法（2..{MAX_WD}）")
-    if not (2 <= layers_n <= MAX_LAYERS):
-        errs.append(f"层数 {layers_n} 不合法（2..{MAX_LAYERS}）")
-    if not (50 <= est <= MAX_VOX):
-        errs.append(f"estimatedVoxels {est} 不合理（50~{MAX_VOX}）")
-    perrs, parts_norm = dc.parse_parts_decl(args.get("parts"), chain.desc)
-    if perrs:
-        errs += perrs
-    else:
-        chain._parsed_parts = parts_norm
-    return errs
 
 
-def check_save_schema(chain, args):
-    """画图阶段双轨 Schema 校验（save_design3 算子协议 / save_design 二维画稿协议）。"""
-    if isinstance(args, dict) and "ops" in args:
-        return check_save3_schema(args, chain.plan, chain.parts_norm)
-    errs, model, _warns = validate_design_syntax(args)
-    if errs:
-        return errs
-    pg = (chain.plan or {}).get("grid") or {}
-    if (model["grid"]["w"], model["grid"]["d"]) != (pg.get("w"), pg.get("d")):
-        errs.append(f"网格 {model['grid']['w']}x{model['grid']['d']} 与规划 {pg.get('w')}x{pg.get('d')} 不一致")
-    if len(model["layers"]) != (chain.plan or {}).get("layers"):
-        errs.append(f"层数 {len(model['layers'])} 与规划 {(chain.plan or {}).get('layers')} 不一致")
-    if chain.mode == "fidelity" and not model.get("hasVoxelColors"):
-        errs.append("高保真模式要求逐体素配色：每层提供 colorRows 或 colorPatches")
-    lerrs, _, _ = pb.parse_part_labels(args, chain.parts_norm, model)
-    if lerrs:
-        errs += lerrs
-    return errs
-
-
-def check_revise_schema(chain, args):
-    """修订阶段双轨 Schema 校验（revise_ops 算子修订 / revise_design 逐格补丁）。"""
-    if not isinstance(args, dict):
-        return ["补丁必须是对象"]
-    errs = []
-    if "ops" in args:
-        if not isinstance(args.get("ops"), list) or not args["ops"]:
-            return ["revise_ops 的 ops 必须是非空列表（完整的新算子列表）"]
-        part_ids = [p["id"] for p in (chain.parts_norm or [])]
-        errs += vo.validate_ops_schema(args["ops"], chain.default_part, part_ids)
-        base = str(args.get("baseRevision") or "").strip()
-        if not re.fullmatch(r"r\d{3}", base):
-            errs.append("baseRevision 必须形如 r001")
-        return errs
-    edits = args.get("edits")
-    if not isinstance(edits, list) or not edits:
-        errs.append("补丁缺少 edits（逐格修改）或 ops（算子级修订）：不能整模重画")
-    for k in ("layers", "grid", "rows", "colorRows", "parts", "boxes", "coreBoxes"):
-        if k in args:
-            errs.append(f"补丁不能携带 {k}——逐格修改用 edits，按部件调整用 ops（revise_ops）")
-    base = str(args.get("baseRevision") or "").strip()
-    if not re.fullmatch(r"r\d{3}", base):
-        errs.append("baseRevision 必须形如 r001")
-    return errs
-
-
-def check_label_schema(chain, args):
-    """label_parts 只补标注阶段的 Schema 校验。"""
-    errs, _, _ = pb.parse_part_labels(args, chain.parts_norm, chain.model)
-    for k in ("layers", "grid", "rows", "colorRows", "edits", "parts"):
-        if k in args:
-            errs.append(f"标注阶段不能携带 {k}——画稿保留，不要重新 save_design")
-    return errs
-
-
-def check_save3_schema(args, plan, parts_norm):
-    """校验 save_design3 的顶层结构与算子静态 Schema。"""
-    if not isinstance(args, dict):
-        return ["save_design3 的 args 必须是对象"]
-    errs = []
-    if not str(args.get("slug") or "").strip():
-        errs.append("缺少 slug（ascii-id）")
-    feats = [str(f).strip() for f in (args.get("features") or []) if str(f).strip()]
-    if not feats:
-        errs.append("features 几何特征清单缺失")
-    ops = args.get("ops")
-    if not isinstance(ops, list) or not ops:
-        errs.append("ops 缺失或为空：至少需要一个构造算子")
-        return errs
-    part_ids = [p["id"] for p in (parts_norm or [])]
-    default_part = str(args.get("defaultPart") or "").strip()
-    if default_part and part_ids and default_part not in part_ids:
-        errs.append(f"defaultPart「{default_part}」不是规划里的部位（可用：{'、'.join(part_ids)}）")
-    errs += vo.validate_ops_schema(ops, default_part, part_ids)
-    return errs
-
-
-def draw_allowed_actions(chain):
-    """画图阶段可接受的 action：有候选草稿时只接受算子轨道纠错（save_design3/revise_ops）。"""
-    if chain.draft is not None:
-        return {"save_design3", "revise_ops"}
-    return {"save_design3", "save_design"}
-
-
-def check_draw_schema(chain, args, action=None):
-    """画图阶段 Schema 分发：按 action 区分草稿修订（revise_ops）与 save 协议。
-
-    action 缺省时（兼容旧直接调用）按 args 键推断；显式 action 优先，
-    避免 save_design3 带杂散 baseRevision 被误路由进草稿 Schema。
-    """
-    is_revise = action == "revise_ops" or (
-        action is None and isinstance(args, dict) and "baseRevision" in args)
-    if is_revise:
-        if chain.draft is None:
-            return ["当前没有已编译的候选草稿，draw 阶段不接受 revise_ops——请先输出 save_design3"]
-        return check_draft_revise_schema(chain, args)
-    return check_save_schema(chain, args)
-
-
-def check_draft_revise_schema(chain, args):
-    """草稿局部纠错（revise_ops，基线 r000）的 Schema 校验。"""
-    if not isinstance(args, dict):
-        return ["revise_ops 的 args 必须是对象"]
-    if not isinstance(args.get("ops"), list) or not args["ops"]:
-        return ["revise_ops 的 ops 必须是非空列表（完整的新算子列表）"]
-    errs = []
-    part_ids = [p["id"] for p in (chain.parts_norm or [])]
-    errs += vo.validate_ops_schema(args["ops"], chain.draft["default_part"], part_ids)
-    base = str(args.get("baseRevision") or "").strip()
-    if base != DRAFT_BASE_REVISION:
-        errs.append(f"草稿修订的 baseRevision 必须是 \"{DRAFT_BASE_REVISION}\""
-                    f"（草稿尚未成为正式版本），实际 {base or '(空)'!r}")
-    for k in ("edits", "layers", "grid", "rows", "colorRows"):
-        if k in args:
-            errs.append(f"草稿修订不能携带 {k}——只接受完整算子列表 ops")
-    return errs
+# Schema 校验单源在 workflow_schema；此处重导出保持既有导入面与测试兼容。
+from .workflow_schema import (  # noqa: E402,F401
+    check_draft_revise_schema, check_draw_schema, check_label_schema, check_plan_schema,
+    check_revise_schema, check_save3_schema, check_save_schema, draw_allowed_actions,
+)
 
 
 def _strip_color_for_geo(op):
@@ -295,23 +151,40 @@ def validate_ops_candidate(chain, ops, *, name, slug, features, notes, default_p
                              "bad_part_ids": bad_ids}
 
 
-def save_draw_draft(chain, args, bundle, contract_errors=None):
-    """把编译通过但门禁/契约未过的候选保存为内存草稿（不递增正式 revision、不生成产物）。
+def save_draw_draft(chain, args, bundle, contract_errors=None, obligation_errors=None,
+                    obligation_result=None):
+    """把编译通过但门禁/契约/需求几何义务未过的候选保存为内存草稿（不晋升正式版本）。
 
     历史最佳草稿按冻结的结构化排序键选择（gate_replay.rank_key_gate：先受影响部位数、
-    再错误格总数、再严重度；平手保留先出现的，稳定），不再只比较错误字符串条数；
-    每次落草稿同步维护 chain.draft_ranking 审计记录。
-    contract_errors 非空表示门禁干净但几何契约未过（签名前缀 contract:，供动态预算
-    的重复检测与进展判定使用）。
+    再错误格总数、再严重度；平手保留先出现的，稳定）；需求几何义务失败的草稿按失败条数
+    排序（越少越优先，仍保持 4 元组契约），便于预算耗尽时取更优候选。
+    contract_errors 非空表示门禁干净但几何契约未过；obligation_errors 非空表示门禁/契约
+    干净但核心需求几何义务未过（签名前缀 shape:）。
     """
+    obls = []
+    for v in (obligation_errors or []):
+        if isinstance(v, dict):
+            obls.append({"id": v.get("id"), "label": v.get("label"),
+                         "message": str(v.get("message") or v.get("label") or v.get("id") or "")[:240]})
+        else:
+            obls.append({"id": None, "label": None, "message": str(v)[:240]})
     if bundle["gate_errs"]:
         signature = "gate:" + dbudget.fingerprint("gate", bundle["gate_errs"],
                                                   bundle["bad_part_ids"])["digest"]
     elif contract_errors:
         signature = "contract:" + dbudget.fingerprint(
             "contract", [v.get("message", "") for v in contract_errors])["digest"]
+    elif obls:
+        signature = "shape:" + dbudget.fingerprint(
+            "shape", [v["message"] for v in obls])["digest"]
     else:
         signature = dbudget.fingerprint("gate", [], [])["digest"]
+    rank = gate_replay.rank_key_gate(
+        bundle["gate_errs"], bundle["gate_cells"],
+        gate_replay.cells_part_map(bundle["bound"]["parts"]))
+    if obls and not bundle["gate_errs"] and not contract_errors:
+        # 门禁/契约干净但义务失败：按失败义务条数排序，避免预算耗尽时选到更差草稿
+        rank = (0, len(obls), 0, ())
     chain.draft = {
         "args": args, "ops": bundle["ops"], "model": bundle["model"],
         "assign": bundle["assign"], "parts_norm": bundle["bound"]["parts"],
@@ -320,9 +193,9 @@ def save_draw_draft(chain, args, bundle, contract_errors=None):
         "gate_errors": list(bundle["gate_errs"]), "gate_cells": list(bundle["gate_cells"]),
         "bad_part_ids": bundle["bad_part_ids"],
         "contract_errors": [dict(v) for v in (contract_errors or [])],
-        "rank": gate_replay.rank_key_gate(
-            bundle["gate_errs"], bundle["gate_cells"],
-            gate_replay.cells_part_map(bundle["bound"]["parts"])),
+        "obligation_errors": obls,
+        "obligation_result": obligation_result,
+        "rank": rank,
         "signature": signature,
     }
     gate_replay.record_draft_ranking(chain, chain.draft)
@@ -374,10 +247,20 @@ def promote_candidate(chain, model, bound, ops, default_part, degraded_gate_errs
     chain.emit("design", "\n".join(ascii_lines), {"design": model, "slug": model["slug"]})
 
 
-def accept_design3(chain, args, max_redraws):
-    """编译并校验 save_design3：通过部位契约与双角色突显门禁后写入主链状态。
+def _shape_error_messages(failed):
+    """把义务失败项整理成反馈/记录用的中文短句。"""
+    msgs = []
+    for item in (failed or []):
+        label = item.get("label") or item.get("id") or "需求几何义务"
+        detail = "；".join(str(e) for e in (item.get("errors") or [])[:3])
+        msgs.append(f"{label}：{detail}" if detail else str(label))
+    return msgs
 
-    门禁未过时不再直接整稿打回：候选保存为草稿并反馈局部纠错要求；
+
+def accept_design3(chain, args, max_redraws):
+    """编译并校验 save_design3：通过部位契约、门禁与需求几何义务后写入主链状态。
+
+    门禁/义务未过时不再直接整稿打回：候选保存为草稿并反馈局部纠错要求；
     完整重绘机会由 max_redraws 约束（redraws 在 run_draw_phase 按实际整模重绘计数）。
     """
     errs, stage, bundle = validate_ops_candidate(
@@ -410,6 +293,25 @@ def accept_design3(chain, args, max_redraws):
     contract_violations = _run_contract(chain, bundle["model"])
     if contract_violations:
         return _reject_by_contract(chain, args, bundle, contract_violations)
+    shape_result, shape_failed = shape_improve.evaluate_candidate(
+        chain, bundle["model"], bundle["assign"], bundle["bound"]["parts"], stage="draw")
+    if shape_failed:
+        msgs = _shape_error_messages(shape_failed)
+        chain.record_rejection("shape", msgs[0] if msgs else "需求几何义务未通过",
+                               part_ids=[str(x.get("part") or "") for x in shape_failed
+                                         if x.get("part")])
+        chain.failures.append({"kind": "shape", "stage": "draw_draft",
+                               "errors": [m[:200] for m in msgs[:8]]})
+        save_draw_draft(chain, args, bundle, obligation_errors=msgs,
+                        obligation_result=shape_result)
+        shape_improve.record_feedback(
+            chain, shape_result, base_revision=DRAFT_BASE_REVISION,
+            allow_redraw=(getattr(chain, "redraws", 0) < max_redraws))
+        return False
+    if shape_result is not None:
+        chain.shape_quality = shape_result
+        chain.emit("info", "需求几何义务检查通过（"
+                   f"{shape_result.get('passed')}/{shape_result.get('total')}）")
     promote_candidate(chain, bundle["model"], bundle["bound"], bundle["ops"],
                       str(args.get("defaultPart") or "").strip() or (
                           chain.parts_norm[0]["id"] if chain.parts_norm else None))
@@ -471,6 +373,34 @@ def apply_draft_revision(chain, patch):
     contract_violations = _run_contract(chain, bundle["model"])
     if contract_violations:
         return _reject_by_contract(chain, draft["args"], bundle, contract_violations)
+    before_result = shape_improve._check(chain, draft["model"], draft["assign"],
+                                         draft["parts_norm"])
+    shape_result, shape_failed = shape_improve.evaluate_candidate(
+        chain, bundle["model"], bundle["assign"], bundle["bound"]["parts"],
+        stage="draft_revision")
+    if before_result is not None and shape_result is not None:
+        regressions = shape_improve.retention_between(chain, before_result, shape_result)
+        if regressions:
+            msg = shape_improve.regression_text(chain, regressions, DRAFT_BASE_REVISION,
+                                                hint="草稿修订")
+            chain.record_rejection("shape_retention", msg[:240],
+                                   part_ids=[str(r.get("id") or r) for r in regressions][:8])
+            chain.observe(msg)
+            return False
+    if shape_failed:
+        msgs = _shape_error_messages(shape_failed)
+        chain.record_rejection("shape", msgs[0] if msgs else "需求几何义务未通过",
+                               part_ids=[str(x.get("part") or "") for x in shape_failed
+                                         if x.get("part")])
+        chain.failures.append({"kind": "shape", "stage": "draw_draft",
+                               "errors": [m[:200] for m in msgs[:8]]})
+        save_draw_draft(chain, draft["args"], bundle, obligation_errors=msgs,
+                        obligation_result=shape_result)
+        shape_improve.record_feedback(chain, shape_result, base_revision=DRAFT_BASE_REVISION,
+                                      allow_redraw=True)
+        return False
+    if shape_result is not None:
+        chain.shape_quality = shape_result
     promote_candidate(chain, bundle["model"], bundle["bound"], bundle["ops"],
                       draft["default_part"])
     return True
@@ -542,6 +472,21 @@ def apply_ops_revision(chain, patch, max_geo_ops, max_color_ops):
                       + "\n- ".join(msgs[:4])
                       + "\n请修正相关算子后重新提交（其余算子原样保留）。")
         return False
+
+    # 需求特征保留：已通过的需求几何义务不得在修订后退化（防视觉/结构修订抹掉关键特征）。
+    regressions, _before_result, after_result = shape_improve.revision_regression(
+        chain, bundle["model"], bundle["assign"], bundle["bound"]["parts"])
+    if regressions:
+        msg = shape_improve.regression_text(chain, regressions, base_rev, hint="本次修订")
+        chain.record_rejection("shape_retention", msg[:240],
+                               part_ids=[str(r.get("id") or r) for r in regressions][:8])
+        chain.observe(msg)
+        return False
+    if after_result is not None:
+        shape_improve.record_check(
+            chain, "revise", after_result, bundle["model"],
+            hard_failed=shape_improve.hard_failures(chain, after_result))
+        chain.shape_quality = after_result
 
     rp.note_accepted_geo(chain, geo_changed, len(old_ops))
     chain.ops = new_ops

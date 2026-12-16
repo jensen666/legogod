@@ -116,11 +116,11 @@ M_CASES = [
                  "黑鼻双眼外露=part_color_ratio_min/exposed_color_min；"
                  "短尾存在且连入主体=part_min_volume+parts_adjacent_min",
         "require_parts": [
-            ("身体", ("身体", "body", "躯干")),
+            ("身体", ("身体", "body", "躯干", "torso")),
             ("头部", ("头部", "头", "head")),
             ("腿", ("腿", "leg")),
             ("耳朵", ("耳", "ear")),
-            ("鼻子", ("鼻", "nose")),
+            ("鼻子", ("鼻子", "nose")),
             ("眼睛", ("眼", "eye")),
             ("尾巴", ("尾巴", "尾", "tail")),
         ],
@@ -128,11 +128,14 @@ M_CASES = [
             ["g_legs_separate_min", ("腿", "leg"), 4],
             ["pair_sides_min", ("耳", "耳朵", "ear"), 1],
             ["part_below_ref", ("耳", "耳朵", "ear"), ("头", "头部", "head"), 0.5],
-            ["part_color_ratio_min", ("鼻子", "鼻", "nose"), "K", 0.5],
-            ["exposed_color_min", ("鼻子", "鼻", "nose"), 1, "K", ("身体", "body")],
-            ["exposed_color_min", ("眼睛", "眼", "eye"), 2, None, ("身体", "body")],
+            ["part_color_ratio_min", ("鼻子", "nose"), "K", 0.5],
+            ["exposed_color_min", ("鼻子", "nose"), 1, "K",
+             ("身体", "body", "躯干", "torso")],
+            ["exposed_color_min", ("眼睛", "眼", "eye"), 2, None,
+             ("身体", "body", "躯干", "torso")],
             ["part_min_volume", ("尾巴", "尾", "tail"), 1],
-            ["parts_adjacent_min", ("尾巴", "尾", "tail"), ("身体", "body"), 1],
+            ["parts_adjacent_min", ("尾巴", "尾", "tail"),
+             ("身体", "body", "躯干", "torso"), 1],
         ],
     },
     {
@@ -244,7 +247,7 @@ M_CASES = [
         "notes": "头身分体可辨=part_above_ref+part_min_volume；双尖耳成对=both_sides+tapered_parts_min；"
                  "四爪存在=g_part_clusters_min；尾巴上翘并连入身体=part_span_min(y)+parts_adjacent_min",
         "require_parts": [
-            ("身体", ("身体", "body")),
+            ("身体", ("身体", "body", "躯干", "torso")),
             ("头部", ("头部", "头", "head")),
             ("耳朵", ("耳", "ear")),
             ("爪子", ("爪", "脚", "paw")),
@@ -257,7 +260,8 @@ M_CASES = [
             ["tapered_parts_min", ("耳", "耳朵", "ear"), 2, 0.7],
             ["g_part_clusters_min", ("爪", "脚", "paw"), 4],
             ["part_span_min", ("尾巴", "尾", "tail"), 2, "y"],
-            ["parts_adjacent_min", ("尾巴", "尾", "tail"), ("身体", "body"), 1],
+            ["parts_adjacent_min", ("尾巴", "尾", "tail"),
+             ("身体", "body", "躯干", "torso"), 1],
         ],
     },
     {
@@ -389,8 +393,9 @@ M_CASES = [
         "target_blocks": 240,
         "notes": "六轮成对=g_part_clusters_min+pair_sides_min；驾驶室可辨=part_min_volume；"
                  "云梯独立且外伸=part_span_min+part_extends_beyond+part_min_volume；"
-                 "两侧支撑脚=pair_sides_min+g_grounded_min；红白色分区=part_color_ratio_min+"
-                 "color_ratio_min+colors_distinct_min",
+                 "两侧支撑脚=pair_sides_min+g_grounded_min；红色车身=part_color_ratio_min；"
+                 "多色可辨=colors_distinct_min（原文只要求红色车身，未要求白色涂装，"
+                 "不强制白色占比）",
         "require_parts": [
             ("车身", ("车身", "车体", "body")),
             ("驾驶室", ("驾驶室", "驾驶舱", "cab")),
@@ -408,7 +413,6 @@ M_CASES = [
             ["pair_sides_min", ("支撑脚", "支腿", "支撑", "outrigger"), 1, "auto"],
             ["g_grounded_min", ("支撑脚", "支腿", "支撑", "outrigger")],
             ["part_color_ratio_min", ("车身", "车体", "body"), "R", 0.35],
-            ["color_ratio_min", "WM", 0.05],
             ["colors_distinct_min", 3],
         ],
     },

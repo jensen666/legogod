@@ -7,15 +7,46 @@
 # - 流式已收到部分数据后中断不自动重发（LLMStreamBroken）；
 # - requests 记录本次调用实际发出的 HTTP 请求数（流式失败回退普通 = 2），
 #   由调用方并入「每阶段最多 2 次实际请求」的预算。
-import json, os, re, time, urllib.request, urllib.error
+import json, os, re, threading, time, urllib.request, urllib.error
 from .paths import ENV_FILE
 
 # 不内置任何第三方模型默认值：公开版要求用户显式配置 LEGOGOD_MODEL，
 # 避免把某一服务商的模型名当成项目约定（不同端点支持的模型名不同）。
 MODEL_DEFAULT = ""
 _CONFIG = None
+# 模型调用允许清单（可选）：环境变量 LEGOGOD_ALLOWED_MODELS 指定，逗号分隔；
+# 未配置时不做限制（由所用服务端点自行校验），配置后未列入的模型一律拒绝，
+# 防止误用未授权模型产生费用。示例见 .env.example。
+ENV_ALLOWED_MODELS = "LEGOGOD_ALLOWED_MODELS"
 # 推理原文回调最小间隔（秒）：比正文的 1.0s 更密，逐字增长才看得出来
 REASONING_MIN_INTERVAL = 0.35
+
+# 逐次调用观测（线程本地）：仅在 run_generation 开头 usage_reset() 后启用，
+# 由同一线程里的模型调用自动追加；用于把用量/费用/采样参数写入 run 记录。
+# 未 reset 时保持关闭，避免长期进程/单测里累积无关调用。
+_CALLS = threading.local()
+_LAST_USAGE = threading.local()
+
+
+def usage_reset():
+    """清空并启用当前线程的逐次模型调用记录（每次 run_generation 开始前调用）。"""
+    _CALLS.log = []
+
+
+def usage_snapshot():
+    """当前线程自上次 reset 以来的模型调用记录副本（未启用时返回空列表）。"""
+    return [dict(c) for c in (getattr(_CALLS, "log", None) or [])]
+
+
+def _append_call(entry):
+    log = getattr(_CALLS, "log", None)
+    if log is not None:
+        log.append(entry)
+
+
+def _set_last_usage(usage):
+    """记录最近一次 HTTP 响应的 usage（服务端返回原样，不伪造）。"""
+    _LAST_USAGE.value = dict(usage) if isinstance(usage, dict) else {}
 
 
 def _load_env(path=ENV_FILE):
@@ -54,6 +85,21 @@ def config():
     return _CONFIG
 
 
+def allowed_models():
+    """当前允许的模型清单（环境变量 LEGOGOD_ALLOWED_MODELS，逗号分隔；未配置返回空=不限制）。"""
+    _load_env()
+    raw = os.environ.get(ENV_ALLOWED_MODELS, "")
+    return tuple(item.strip() for item in raw.replace("，", ",").split(",") if item.strip())
+
+
+def model_allowed(model):
+    """模型允许清单校验：未配置清单时不限制；配置后仅允许清单内模型（精确匹配）。"""
+    allow = allowed_models()
+    if not allow:
+        return True
+    return str(model or "").strip() in allow
+
+
 class LLMCancelled(Exception):
     """on_progress 回调抛出此异常 = 外部要求中止本次 LLM 调用（会穿透 _safe_cb）"""
 
@@ -78,6 +124,10 @@ def _remaining(deadline):
 
 def _request(body, timeout):
     cfg = config()
+    model = body.get("model")
+    if not model_allowed(model):
+        raise RuntimeError(
+            f"模型 {model!r} 不在允许清单内（LEGOGOD_ALLOWED_MODELS）；本次请求已拒绝，未发出")
     req = urllib.request.Request(
         cfg["base_url"] + "/chat/completions", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {cfg['api_key']}",
@@ -92,6 +142,7 @@ def _chat_block(body, timeout, verbose):
     t0 = time.time()
     with _request(body, timeout) as r:
         data = json.loads(r.read().decode())
+    _set_last_usage(data.get("usage") or {})
     msg = data["choices"][0]["message"]
     if verbose:
         print(f"  [api] {time.time() - t0:.1f}s, finish={data['choices'][0].get('finish_reason')}, "
@@ -119,7 +170,7 @@ def _chat_stream(body, timeout, verbose, on_progress, deadline=None, on_reasonin
       与 on_progress 各自独立节流；结束时补发一次完整推理，保证末尾不丢。
     """
     body = {**body, "stream": True}
-    t0, chunks, reasoning, finish = time.time(), [], [], None
+    t0, chunks, reasoning, finish, usage = time.time(), [], [], None, None
     received = False
     last_cb = 0.0
     last_rz = 0.0
@@ -139,6 +190,9 @@ def _chat_stream(body, timeout, verbose, on_progress, deadline=None, on_reasonin
                 except ValueError:
                     continue
                 ch = (obj.get("choices") or [{}])[0]
+                if isinstance(obj.get("usage"), dict) and obj["usage"]:
+                    # 服务端在末尾 chunk 带回 usage（计费字段由各服务端自行命名）；缺省则记未知
+                    usage = obj["usage"]
                 delta = ch.get("delta") or {}
                 if delta.get("content"):
                     chunks.append(delta["content"])
@@ -164,6 +218,7 @@ def _chat_stream(body, timeout, verbose, on_progress, deadline=None, on_reasonin
             raise LLMStreamBroken("流式已收到部分数据后中断，按协议不自动重发")
         raise
     text = "".join(chunks)
+    _set_last_usage(usage or {})
     if on_progress:
         _safe_cb(on_progress, text, time.time() - t0)
     if on_reasoning and reasoning:
@@ -181,8 +236,9 @@ def _default_model():
     return os.environ.get("LEGOGOD_MODEL") or MODEL_DEFAULT
 
 
-def chat(messages, max_tokens=16384, temperature=0.2, timeout=600, verbose=True,
-         on_progress=None, deadline=None, reasoning_effort=None, on_reasoning=None):
+def _chat_impl(messages, max_tokens=16384, temperature=0.2, timeout=600, verbose=True,
+               on_progress=None, deadline=None, reasoning_effort=None, on_reasoning=None,
+               model=None):
     """对话补全。返回 {"content", "reasoning_content", "finish", "requests"}。
 
     - on_progress(text_so_far, elapsed_s)：流式期间的节流回调（约 1s 一次）；
@@ -197,7 +253,8 @@ def chat(messages, max_tokens=16384, temperature=0.2, timeout=600, verbose=True,
     - 密钥校验延迟到真正发起 HTTP 请求的 _request() 内执行，保证无 .env 环境下全部单测可运行。
     """
     rem = _remaining(deadline)
-    body = {"model": _default_model(), "messages": messages,
+    _LAST_USAGE.value = None
+    body = {"model": model or _default_model(), "messages": messages,
             "max_tokens": max_tokens, "temperature": temperature}
     if reasoning_effort:
         body["reasoning_effort"] = reasoning_effort
@@ -225,6 +282,51 @@ def chat(messages, max_tokens=16384, temperature=0.2, timeout=600, verbose=True,
     _emit_block_reasoning(on_reasoning, reasoning, time.time() - t_block)
     return {"content": content, "reasoning_content": reasoning,
             "finish": finish, "requests": n}
+
+
+def chat(messages, max_tokens=16384, temperature=0.2, timeout=600, verbose=True,
+         on_progress=None, deadline=None, reasoning_effort=None, on_reasoning=None,
+         model=None):
+    """对话补全。返回 {"content", "reasoning_content", "finish", "requests"}。
+
+    与 _chat_impl 行为完全一致，额外在启用观测（usage_reset 之后）的线程里
+    把每次调用的耗时、采样参数与 usage 追加到线程本地记录，供 run 记录汇总；
+    未启用观测时不产生记录，也不改变请求体与返回值。
+    model 可选：路线专属服务（如视觉理解模型）可显式指定，缺省用配置模型。
+    """
+    tracking = getattr(_CALLS, "log", None) is not None
+    t0 = time.time()
+    try:
+        res = _chat_impl(messages, max_tokens=max_tokens, temperature=temperature,
+                         timeout=timeout, verbose=verbose, on_progress=on_progress,
+                         deadline=deadline, reasoning_effort=reasoning_effort,
+                         on_reasoning=on_reasoning, model=model)
+    except BaseException as exc:
+        if tracking:
+            _append_call({
+                "model": model or _safe_model(), "temperature": temperature,
+                "maxTokens": max_tokens, "reasoningEffort": reasoning_effort,
+                "elapsedS": round(time.time() - t0, 2), "outcome": "error",
+                "errorType": type(exc).__name__, "error": str(exc)[:200],
+            })
+        raise
+    if tracking:
+        _append_call({
+            "model": model or _safe_model(), "temperature": temperature,
+            "maxTokens": max_tokens, "reasoningEffort": reasoning_effort,
+            "elapsedS": round(time.time() - t0, 2), "outcome": "ok",
+            "finish": res.get("finish"), "requests": res.get("requests", 1),
+            "usage": getattr(_LAST_USAGE, "value", None) or {},
+        })
+    return res
+
+
+def _safe_model():
+    """组装观测元数据用的模型名；配置缺失时不抛异常（观测不得影响主链）。"""
+    try:
+        return _default_model()
+    except Exception:  # noqa: BLE001 - 观测字段失败不能影响生成
+        return ""
 
 
 def _emit_block_reasoning(on_reasoning, reasoning, elapsed=0.0):

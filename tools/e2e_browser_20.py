@@ -12,6 +12,11 @@
         --out artifacts/e2e-20/20261101-0220 --concurrency 3
     python -m tools.e2e_browser_20 --cases C01 --out artifacts/e2e-20/smoke   # 单例冒烟
     python -m tools.e2e_browser_20 --cases C02-C20 --resume --out <同一目录>
+    # 路线对照（方案 05）：M 组主对照用快速模式；R 组不传 --modes（实际模式核对为 fast）
+    python -m tools.e2e_browser_20 --cases M01-M20 --modes fast --routes A,B \
+        --out artifacts/e2e-20/shape-AB-m
+    python -m tools.e2e_browser_20 --cases R01-R10 --routes A,B \
+        --out artifacts/e2e-20/shape-AB-r
 
 退出码：所有案例任务成功且断言通过 = 0；有失败/断言不通过 = 1（--allow-failures 时仍返回 0，
 用于如实记录探索性批量运行）；基础设施错误（服务不可用/浏览器启动失败）= 2。
@@ -26,6 +31,7 @@ import sys
 import time
 import traceback
 from datetime import datetime
+from urllib.parse import urlsplit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -35,6 +41,11 @@ from tools.e2e_cases_20 import CASES, all_cases, find_case  # noqa: E402
 from tools.e2e_cases_g import all_g_cases, find_g_case  # noqa: E402  G 组独立确认集接线
 
 _ENV_CACHE = {}
+
+# 造型路线对照实验（方案 05）：仅实验模式服务识别该请求头；只注入 POST /api/build。
+SHAPE_ROUTE_HEADER = "X-Legogod-Shape-Route"
+ROUTE_ARMS = ("A", "B", "C", "D", "E")
+_BUILD_URL_RE = re.compile(r"^https?://[^/]+/api/build(?:\?[^#]*)?$")
 
 
 def case_env_snapshot():
@@ -200,7 +211,31 @@ def shot(page, path):
         return f"screenshot failed: {exc}"
 
 
-def parse_cases(spec, modes=None):
+def parse_routes(spec):
+    """解析 --routes（如 "A,B" / ("A", "C")）：只允许 A-E，去空白、转大写、保序去重。
+
+    spec 为 None 表示不启用路线臂（保持旧行为）；非法路线或空列表直接 SystemExit。
+    """
+    if spec is None:
+        return None
+    parts = [str(x) for x in spec] if isinstance(spec, (list, tuple)) else str(spec).split(",")
+    routes, invalid = [], []
+    for part in parts:
+        route = part.strip().upper()
+        if not route:
+            continue
+        if route not in ROUTE_ARMS:
+            invalid.append(route)
+        elif route not in routes:
+            routes.append(route)
+    if invalid:
+        raise SystemExit(f"--routes 非法路线：{','.join(invalid)}；只允许 {','.join(ROUTE_ARMS)}")
+    if not routes:
+        raise SystemExit(f"--routes 至少指定一条路线（可选 {','.join(ROUTE_ARMS)}）")
+    return tuple(routes)
+
+
+def parse_cases(spec, modes=None, routes=None):
     """支持 C01,C02 / C01-C05 / C21 / H01-H10 / G01-G10 / N01-N20 / R01-R10 / M01-M20 / all。
 
     all 仍只含原来的 20 例。区间必须同前缀：`C01-C05` 只挑 C 案例、`H01-H10` 只挑 H 案例，
@@ -211,9 +246,18 @@ def parse_cases(spec, modes=None):
 
     modes：M 组双模式臂（如 ("fast","fidelity")）。给出时每个 M 案例展开成两个 arm 条目，
     并按冻结口径做奇偶交换（同一案例两臂相邻提交）。
+    routes：路线臂（如 ("A","B") 或 "A,B"）。给出时每个案例按路线展开为 `arm=<route>-<mode>`
+    条目（同题各臂相邻、奇偶交换先后）；M 组可叠加 modes（主对照 `--modes fast`），
+    非 M 组不传 --modes 时按默认快速模式核对实际 mode=fast。无 routes 时行为与旧版完全一致。
     """
     if not spec or spec.strip().lower() == "all":
-        return list(CASES)
+        out = list(CASES)
+        routes = parse_routes(routes)
+        if routes is None:
+            return out
+        if modes is not None:
+            raise SystemExit("--modes 只适用于 M 组双模式案例")
+        return _expand_route_arms(out, routes, None)
     # 新 20 例（N01–N20）单源在 tools/e2e_cases_new20.py：导入失败时不影响
     # 既有 C/H/G 案例解析（该模块由本轮验收新增，旧轮次环境可能没有）。
     try:
@@ -270,14 +314,28 @@ def parse_cases(spec, modes=None):
             seen.add(c["id"])
             out.append(c)
     has_m = any(c["id"].upper().startswith("M") for c in out)
-    if has_m and modes is None:
-        # 只给 M 案例时默认跑两臂，避免忘记 --modes 却只跑一半
-        modes = ("fast", "fidelity")
-    if modes:
-        if not has_m:
+    routes = parse_routes(routes)
+    if routes is None:
+        # 旧行为（无 --routes）：M 组默认双模式，其他案例扁平；保持不变
+        if has_m and modes is None:
+            # 只给 M 案例时默认跑两臂，避免忘记 --modes 却只跑一半
+            modes = ("fast", "fidelity")
+        if modes:
+            if not has_m:
+                raise SystemExit("--modes 只适用于 M 组双模式案例")
+            out = _expand_mode_arms(out, modes)
+        return out
+    if not out:
+        return []
+    # 路线臂：--modes 仍只允许 M 组；M 组未给 --modes 时按主对照默认 fast，
+    # R 组/其他组不选模式，只核对实际 mode=fast。
+    if modes is not None:
+        modes = tuple(modes)
+        if any(m not in MODE_ARMS for m in modes):
+            raise SystemExit(f"--modes 只能取 {MODE_ARMS} 中的值")
+        if not has_m or any(not c["id"].upper().startswith("M") for c in out):
             raise SystemExit("--modes 只适用于 M 组双模式案例")
-        out = _expand_mode_arms(out, modes)
-    return out
+    return _expand_route_arms(out, routes, modes or None)
 
 
 MODE_ARMS = ("fast", "fidelity")
@@ -301,15 +359,46 @@ def _expand_mode_arms(cases, modes):
     return expanded
 
 
+def _expand_route_arms(cases, routes, modes=None):
+    """把每个案例按路线展开成臂条目（`<route>-<mode>`）：同题相邻，奇偶交换先后。
+
+    - M 组：按 routes × modes 展开；未给 --modes 时按主对照默认 fast，并由 UI 选择该模式；
+    - 非 M 组（R 组等）：不传 --modes，每个路线一臂，实际模式应核对为 fast（不点击模式控件）；
+    - 臂顺序：偶数案例为 base，奇数案例反转 base；base 按路线分组、组内按模式排列。
+    """
+    arms_routes = list(routes or ())
+    if not arms_routes:
+        raise SystemExit("--routes 不能为空")
+    expanded = []
+    for idx, case in enumerate(cases):
+        is_m = case["id"].upper().startswith("M")
+        if modes and not is_m:
+            raise SystemExit("--modes 只适用于 M 组双模式案例")
+        case_modes = list(modes) if modes else ["fast"]
+        base = []
+        for route in arms_routes:
+            for mode in case_modes:
+                item = dict(case)
+                item["route"] = route
+                item["mode"] = mode
+                item["modeSelect"] = is_m
+                arm = f"{route}-{mode}"
+                item["arm"] = arm
+                item["runKey"] = f"{case['id']}-{arm}"
+                base.append(item)
+        expanded.extend(base if idx % 2 == 0 else list(reversed(base)))
+    return expanded
+
+
 def record_path(outdir, case):
-    """单例记录落盘路径：M 组按 <out>/<CASE>/<arm>/<CASE>.json，旧案例保持扁平路径。"""
+    """单例记录落盘路径：M 组/路线臂按 <out>/<CASE>/<arm>/<CASE>.json，旧案例保持扁平路径。"""
     if case.get("arm"):
         return os.path.join(outdir, case["id"], case["arm"], f"{case['id']}.json")
     return os.path.join(outdir, f"{case['id']}.json")
 
 
 def case_dir_for(outdir, case):
-    """单例证据目录：M 组分模式子目录，禁止两臂覆盖同一案例文件。"""
+    """单例证据目录：M 组分模式子目录、路线臂按 <route>-<mode> 子目录，禁止各臂覆盖。"""
     if case.get("arm"):
         return os.path.join(outdir, case["id"], case["arm"])
     return os.path.join(outdir, case["id"])
@@ -353,40 +442,223 @@ def _mode_policy_errors(result, arm):
     return errors
 
 
+def build_url_pattern(base_url=None):
+    """构造 /api/build 的 URL 匹配式：给了 base_url 时限定同源，避免误伤其他主机/接口。"""
+    if base_url:
+        parsed = urlsplit(base_url)
+        if parsed.scheme and parsed.netloc:
+            origin = re.escape(f"{parsed.scheme}://{parsed.netloc}")
+            return re.compile(r"^" + origin + r"/api/build(?:\?[^#]*)?$")
+    return _BUILD_URL_RE
+
+
+def is_build_request_url(url, base_url=None):
+    """是否匹配同源 POST /api/build 目标（查询串允许；/api/job、静态资源等一律不匹配）。"""
+    return bool(url and build_url_pattern(base_url).match(str(url)))
+
+
+class ShapeRouteHeaderInjector:
+    """只对同源 POST /api/build 注入 X-Legogod-Shape-Route，其他请求/接口不受影响。
+
+    用 Playwright `page.route` 精确匹配 /api/build；回调内仅 POST 加头并保留原始请求头，
+    非 POST 原样放行。安装后到 uninstall 前才生效，保证只影响提交请求；注入结果留证。
+    """
+
+    def __init__(self, page, route_letter, base_url=None):
+        if route_letter not in ROUTE_ARMS:
+            raise SystemExit(f"非法路线：{route_letter!r}；只允许 {','.join(ROUTE_ARMS)}")
+        self.page = page
+        self.route_letter = route_letter
+        self.pattern = build_url_pattern(base_url)
+        self.injected = []
+        self.skipped = []
+        self.errors = []
+        self._handler = self._handle
+        self._installed = False
+
+    def matches(self, url):
+        """该 URL 是否会被本注入器拦截（仅同源 /api/build）。"""
+        return bool(url and self.pattern.match(str(url)))
+
+    def install(self):
+        """注册 Playwright 路由拦截。"""
+        if not self._installed:
+            self.page.route(self.pattern, self._handler)
+            self._installed = True
+
+    def uninstall(self):
+        """移除路由拦截；之后请求不再经过本注入器。"""
+        if self._installed:
+            try:
+                self.page.unroute(self.pattern, self._handler)
+            except Exception as exc:  # noqa: BLE001 - 取消失败留痕，不掩盖主流程错误
+                self.errors.append(f"unroute: {type(exc).__name__}: {exc}")
+            finally:
+                self._installed = False
+
+    def _handle(self, route_obj, request):
+        """Playwright 回调：仅同源 POST /api/build 加路线头并继续；其余原样继续。
+
+        即使路由匹配式被放宽或误调用，也按 URL+方法双重校验，保证不影响静态资源/其他 API。
+        """
+        try:
+            if request.method == "POST" and self.matches(request.url):
+                headers = dict(request.headers)
+                for key in list(headers):
+                    if key.lower() == SHAPE_ROUTE_HEADER.lower():
+                        headers.pop(key, None)
+                headers[SHAPE_ROUTE_HEADER] = self.route_letter
+                route_obj.continue_(headers=headers)
+                self.injected.append(request.url)
+            else:
+                route_obj.continue_()
+                self.skipped.append({"method": getattr(request, "method", None),
+                                     "url": getattr(request, "url", None)})
+        except Exception as exc:  # noqa: BLE001 - 注入失败必须留痕，且不能挂起请求
+            self.errors.append(f"{type(exc).__name__}: {exc}")
+            try:
+                route_obj.continue_()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def evidence(self):
+        """注入证据：头名、路线、成功注入 URL 数、跳过的非 POST 请求与错误。"""
+        return {"header": SHAPE_ROUTE_HEADER, "route": self.route_letter,
+                "injected": len(self.injected), "urls": list(self.injected),
+                "skipped": list(self.skipped), "errors": list(self.errors)}
+
+
+def _case_arm_expectations(case):
+    """解析案例条目的臂语义：路线、期望真实模式、是否由 UI 选模式、runKey。
+
+    - 旧模式臂（无 route）：arm 即模式，需 UI 选择，行为不变；
+    - 路线臂：arm=`<route>-<mode>`；M 组由 UI 选模式，R 组等不选模式只核对 fast；
+    - 无臂旧案例：不做模式选择/核对。
+    """
+    route = case.get("route")
+    arm = case.get("arm")
+    if route:
+        expected_mode = case.get("mode") or "fast"
+        select_mode = bool(case.get("modeSelect"))
+        run_key = case.get("runKey") or f"{case['id']}-{arm}"
+    else:
+        expected_mode = arm
+        select_mode = bool(arm)
+        run_key = case.get("runKey") or (f"{case['id']}-{arm}" if arm else case["id"])
+    return {"route": route, "arm": arm, "expectedMode": expected_mode,
+            "selectMode": select_mode, "runKey": run_key}
+
+
+def verify_submitted_job(job, expected_mode=None, expected_route=None):
+    """核对提交后 /api/job 快照的实际 mode 与 shapeRoute；不一致/缺失即抛 RuntimeError。"""
+    job = job if isinstance(job, dict) else {}
+    if job.get("error"):
+        raise RuntimeError(f"提交后 /api/job 快照读取失败：{job['error']}")
+    actual_mode = job.get("mode")
+    actual_route = job.get("shapeRoute")
+    if expected_mode is not None and actual_mode != expected_mode:
+        raise RuntimeError(f"任务实际 mode={actual_mode!r} 与期望 {expected_mode!r} 不一致")
+    if expected_route is not None and actual_route != expected_route:
+        raise RuntimeError(
+            f"任务实际 shapeRoute={actual_route!r} 与请求路线 {expected_route!r} 不一致"
+            "（请确认服务以 LEGOGOD_SHAPE_EXPERIMENT=1 启动且实验路由已生效）")
+    return {"mode": actual_mode, "shapeRoute": actual_route}
+
+
+def mode_consistency_check(expected, ui_selected, job, result, run_record,
+                           require_present=False):
+    """模式路由一致性：UI 选择、API job、result、run 必须同源；require_present 时 API 必须给值。"""
+    job = job if isinstance(job, dict) else {}
+    result = result if isinstance(result, dict) else {}
+    run_record = run_record if isinstance(run_record, dict) else None
+    seen = {"ui": ui_selected, "api": job.get("mode"), "result": result.get("mode"),
+            "run": run_record.get("mode") if run_record is not None else None}
+    mismatches = [f"{k}={seen[k]!r}" for k in ("api", "result", "run")
+                  if seen[k] is not None and seen[k] != expected]
+    if require_present and seen["api"] is None:
+        mismatches.append("api=None（无法核对实际模式）")
+    return {"expected": expected, "seen": seen, "ok": not mismatches,
+            "mismatches": mismatches}
+
+
+def route_consistency_check(expected_route, job, result=None, run_record=None):
+    """路线路由一致性：job 与最终 run 记录的 shapeRoute 必须等于请求路线。
+
+    result.shapeRoute 非契约必填，仅当其出现时核对；run_record 给出（任务成功）时要求有值。
+    """
+    job = job if isinstance(job, dict) else {}
+    result = result if isinstance(result, dict) else {}
+    run_record = run_record if isinstance(run_record, dict) else None
+    seen = {"job": job.get("shapeRoute"),
+            "result": result.get("shapeRoute") if "shapeRoute" in result else None,
+            "run": run_record.get("shapeRoute") if run_record is not None else None}
+    mismatches = []
+    if seen["job"] != expected_route:
+        mismatches.append(f"job={seen['job']!r}")
+    if "shapeRoute" in result and seen["result"] != expected_route:
+        mismatches.append(f"result={seen['result']!r}")
+    if run_record is not None and seen["run"] != expected_route:
+        mismatches.append(f"run={seen['run']!r}")
+    return {"expected": expected_route, "seen": seen, "ok": not mismatches,
+            "mismatches": mismatches}
+
+
 def start_case(ctx, base_url, case, outdir, timeout_s):
-    """打开创作台 → 选择模式（M 组）→ 填写需求 → 点击开始拼装 → 记录 job id（全部真实 UI 交互）。"""
+    """打开创作台 → 选择模式（M 组/路线臂）→ 填写需求 → 点击开始拼装 → 记录 job id。
+
+    路线臂仅对提交请求注入 X-Legogod-Shape-Route 头，提交后从 /api/job 核对实际
+    mode 与 shapeRoute；无路线时保持原有模式臂/旧案例行为不变（含报错文案）。
+    """
+    info = _case_arm_expectations(case)
+    arm, route = info["arm"], info["route"]
+    expected_mode, select_mode = info["expectedMode"], info["selectMode"]
     page = ctx.new_page()
     # 注意：Playwright 的超时单位是毫秒；单例墙钟上限（秒）只用于轮询判定，不在这里设。
     page.set_default_timeout(60000)
     console_errors = []
     page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
     page.add_init_script(ERROR_COLLECTOR_JS)
-    arm = case.get("arm")
     rec = {"case": case["id"], "name": case["name"], "desc": case["desc"],
            # 需求哈希：逐例冻结证据（每例必存需求哈希）。
            "descHash": hashlib.sha256(case["desc"].encode("utf-8")).hexdigest(),
            "started": time.time(), "startedAt": datetime.now().isoformat(timespec="seconds"),
            "page": page, "console_errors": console_errors,
            "ui": {}, "status": "submitted"}
-    if arm:
+    injector = None
+    if route:
+        # 路线臂：arm/证据目录用 <route>-<mode>；rec["mode"] 待 /api/job 核对后写真实模式
+        rec["route"] = route
         rec["arm"] = arm
-        rec["runKey"] = case.get("runKey") or f"{case['id']}-{arm}"
+        rec["runKey"] = info["runKey"]
+        rec["modeExpected"] = expected_mode
+        injector = ShapeRouteHeaderInjector(page, route, base_url=base_url)
+        injector.install()
+    elif arm:
+        rec["arm"] = arm
+        rec["runKey"] = info["runKey"]
         rec["mode"] = arm
     page.goto(base_url + "/", wait_until="load")
     page.wait_for_selector("#desc", state="visible")
     # 创作台空态 + 3 个示例 + 主按钮（真实可见性检查）
     rec["ui"]["chips"] = page.locator("#chips .chip").count()
     rec["ui"]["emptyText"] = page.locator(".wb-empty").inner_text() if page.locator(".wb-empty").count() else ""
-    if arm:
-        # 选择指定模式并回读选中态（默认档位也一并留证）
+    if select_mode:
+        # 选择指定模式并回读选中态（默认档位也一并留证）：旧模式臂 / M 组路线臂
         rec["ui"]["modeDefault"] = page.eval_on_selector(
             '[data-mode-group] input[name="mode"]:checked', "el => el.value")
-        page.click(f'[data-mode-option="{arm}"]')
+        page.click(f'[data-mode-option="{expected_mode}"]')
         selected = page.eval_on_selector(
             '[data-mode-group] input[name="mode"]:checked', "el => el.value")
         rec["ui"]["modeSelected"] = selected
-        if selected != arm:
-            raise RuntimeError(f"UI 模式回读不一致：期望 {arm}，实际 {selected}")
+        if selected != expected_mode:
+            raise RuntimeError(f"UI 模式回读不一致：期望 {expected_mode}，实际 {selected}")
+    elif route:
+        # R 组路线臂不传 --modes：不点击模式控件，只记录默认档位；实际模式仍由 /api/job 核对
+        try:
+            rec["ui"]["modeDefault"] = page.eval_on_selector(
+                '[data-mode-group] input[name="mode"]:checked', "el => el.value")
+        except Exception:  # noqa: BLE001 - 无模式控件时留空，实际模式以 API 核对为准
+            rec["ui"]["modeDefault"] = None
     page.fill("#desc", case["desc"])
     filled = page.input_value("#desc")
     if filled != case["desc"]:
@@ -400,8 +672,32 @@ def start_case(ctx, base_url, case, outdir, timeout_s):
     rec["urlAfterSubmit"] = page.url
     page.wait_for_selector(".wb-status", state="visible", timeout=30000)
     rec["ui"]["submitSnapshot"] = ui_snapshot(page)
-    if arm:
-        # 从 API 核对 job.mode，确认实际路由与 UI 选择一致
+    if route:
+        # 先留注入证据，再核对 /api/job 的实际 shapeRoute 与 mode；失败即中止该臂
+        rec["shapeRouteHeader"] = injector.evidence()
+        if rec["shapeRouteHeader"]["errors"] or rec["shapeRouteHeader"]["injected"] < 1:
+            injector.uninstall()
+            raise RuntimeError(
+                "X-Legogod-Shape-Route 头未成功注入 /api/build："
+                f"injected={rec['shapeRouteHeader']['injected']} "
+                f"errors={rec['shapeRouteHeader']['errors'][:2]}")
+        try:
+            job_now = fetch_job(page, rec["job_id"])
+        except Exception as exc:  # noqa: BLE001
+            job_now = {"error": f"提交后快照读取失败：{exc}"}
+        finally:
+            injector.uninstall()
+        checked = verify_submitted_job(job_now, expected_mode=expected_mode,
+                                       expected_route=route)
+        rec["jobModeAtSubmit"] = checked["mode"]
+        rec["jobShapeRouteAtSubmit"] = checked["shapeRoute"]
+        rec["shapeRoute"] = checked["shapeRoute"]
+        # rec["mode"] 保持真实模式（由 /api/job 核对），不得写成臂名 "A-fast"
+        rec["mode"] = checked["mode"]
+        rec["ui"]["jobModeAtSubmit"] = checked["mode"]
+        rec["ui"]["jobShapeRouteAtSubmit"] = checked["shapeRoute"]
+    elif arm:
+        # 旧模式臂：从 API 核对 job.mode，确认实际路由与 UI 选择一致（行为保持不变）
         try:
             job_now = fetch_job(page, rec["job_id"])
         except Exception as exc:  # noqa: BLE001
@@ -455,6 +751,9 @@ def finalize_case(rec, outdir, case_dir):
     rec["taskOk"] = bool(result.get("ok"))
     rec["runId"] = result.get("run_id")
     rec["elapsedFinal"] = round(time.time() - rec["started"], 1)
+    if rec.get("route"):
+        # 路线臂：以最终 /api/job 快照的实际 shapeRoute 为准（提交时值另存 jobShapeRouteAtSubmit）
+        rec["shapeRoute"] = job.get("shapeRoute")
 
     # ---------- 工作台结果态 ----------
     shots = []
@@ -585,20 +884,28 @@ def finalize_case(rec, outdir, case_dir):
 
     # ---------- 模式路由一致性：UI 选择、API job、result、run 必须同源 ----------
     if rec.get("arm"):
-        run_mode = (rec.get("runRecord") or {}).get("mode")
-        seen = {"ui": rec["ui"].get("modeSelected"), "api": job.get("mode"),
-                "result": result.get("mode"), "run": run_mode}
-        mismatches = [f"{k}={seen[k]!r}" for k in ("api", "result", "run")
-                      if seen[k] is not None and seen[k] != rec["arm"]]
-        rec["modeCheck"] = {"expected": rec["arm"], "seen": seen,
-                            "ok": not mismatches, "mismatches": mismatches}
-        if mismatches:
+        # 路线臂按真实模式核对（rec["mode"]），旧模式臂 expected 仍为 arm（两者在旧臂相等）
+        expected_mode = rec.get("modeExpected") or rec.get("mode") or rec["arm"]
+        rec["modeCheck"] = mode_consistency_check(
+            expected_mode, rec["ui"].get("modeSelected"), job, result,
+            rec.get("runRecord") or {}, require_present=bool(rec.get("route")))
+        if not rec["modeCheck"]["ok"]:
             rec["assertOk"] = False
-            rec["modeCheckError"] = "模式路由不一致：" + "，".join(mismatches)
+            rec["modeCheckError"] = "模式路由不一致：" + "，".join(rec["modeCheck"]["mismatches"])
+
+    # ---------- 路线路由一致性：请求路线、job、最终 run 的 shapeRoute 必须同源 ----------
+    if rec.get("route"):
+        # 任务成功（有 runId）时要求 run 记录也带正确 shapeRoute；run 记录未读到按缺失判失败
+        run_record = (rec.get("runRecord") or {}) if rec.get("runId") else None
+        rec["routeCheck"] = route_consistency_check(rec["route"], job, result, run_record)
+        if not rec["routeCheck"]["ok"]:
+            rec["assertOk"] = False
+            rec["routeCheckError"] = "路线路由不一致：" + "，".join(rec["routeCheck"]["mismatches"])
 
     # ---------- 任务结果级模式事实断言（快速无评审/无保底，高保真保底≤1 次） ----------
     if rec.get("arm"):
-        policy_errors = _mode_policy_errors(result, rec["arm"])
+        # 路线臂的臂名是 <route>-<mode>，模式事实必须按真实模式（rec["mode"]）检查
+        policy_errors = _mode_policy_errors(result, rec.get("mode") or rec["arm"])
         rec["modePolicy"] = {"ok": not policy_errors, "errors": policy_errors}
         metrics = (rec.get("assertion") or {}).get("metrics")
         if isinstance(metrics, dict):
@@ -632,6 +939,9 @@ def finalize_case(rec, outdir, case_dir):
     slim["job"] = {"id": job.get("id"), "status": job.get("status"),
                    "live": job.get("live"), "desc": (job.get("desc") or "")[:120],
                    "logs": len(job.get("logs") or [])}
+    if rec.get("route"):
+        # 路线轮在 job 摘要中保留实测 shapeRoute，便于离线核对（完整 job 仍在运行时未落盘）
+        slim["job"]["shapeRoute"] = job.get("shapeRoute")
     record_dir = case_dir if rec.get("arm") else outdir
     os.makedirs(record_dir, exist_ok=True)
     with open(os.path.join(record_dir, f"{rec['case']}.json"), "w", encoding="utf-8") as f:
@@ -710,6 +1020,10 @@ def main(argv=None):
     ap.add_argument("--cases", default="all", help="C01,C02 或 C01-C05 或 M01-M20 或 all")
     ap.add_argument("--modes", default=None,
                     help="M 组双模式臂（如 fast,fidelity）：每个 M 案例按奇偶交换顺序各跑一臂")
+    ap.add_argument("--routes", default=None,
+                    help="造型路线臂（如 A,B）：每个案例按路线展开为 <route>-<mode> 臂并奇偶交换；"
+                         "M 组可配 --modes fast（主对照），R 组不传 --modes 并核对实际 mode=fast；"
+                         "仅对 POST /api/build 注入 X-Legogod-Shape-Route 头")
     ap.add_argument("--concurrency", type=int, default=3)
     ap.add_argument("--timeout", type=int, default=2100, help="单例墙钟上限（秒）")
     ap.add_argument("--poll", type=float, default=5.0, help="轮询间隔（秒）")
@@ -724,10 +1038,14 @@ def main(argv=None):
     modes = None
     if args.modes:
         modes = tuple(x.strip() for x in args.modes.split(",") if x.strip())
-    cases = parse_cases(args.cases, modes)
+    routes = parse_routes(args.routes) if args.routes is not None else None
+    cases = parse_cases(args.cases, modes, routes)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     outdir = os.path.abspath(args.out or os.path.join(ROOT, "artifacts", "e2e-20", stamp))
     os.makedirs(outdir, exist_ok=True)
+    if routes:
+        log(f"路线对照：{','.join(routes)}（共 {len(cases)} 臂；同题相邻提交、奇偶交换先后；"
+            "证据目录 <CASE>/<route>-<mode>/）")
 
     # 服务可用性自检（真实 HTTP，不含 LLM）
     import urllib.request
@@ -782,16 +1100,25 @@ def main(argv=None):
                     rec["caseDir"] = case_dir
                     rec["runKey"] = key
                     active.append(rec)
-                    mode_note = f" mode={case['arm']}" if case.get("arm") else ""
+                    if case.get("route"):
+                        mode_note = f" route={case['route']} mode={case.get('mode')}"
+                    else:
+                        mode_note = f" mode={case['arm']}" if case.get("arm") else ""
                     log(f"▶ {key} {case['name']}{mode_note} 已提交 job={rec['job_id']}")
                 except Exception as exc:  # noqa: BLE001
                     log(f"❌ {key} 提交失败：{exc}")
-                    results[key] = {
-                        "case": case["id"], "runKey": key, "mode": case.get("arm"),
+                    failure = {
+                        "case": case["id"], "runKey": key,
+                        "mode": case.get("mode") if case.get("route") else case.get("arm"),
                         "name": case["name"], "status": "submit_failed",
                         "error": f"{exc}\n{traceback.format_exc()[:800]}",
                         "elapsedS": 0, "taskOk": False, "assertOk": False,
                     }
+                    if case.get("route"):
+                        failure["route"] = case["route"]
+                        failure["arm"] = case.get("arm")
+                        failure["modeExpected"] = case.get("mode")
+                    results[key] = failure
                     atomic_write_json(record_path(outdir, case), results[key])
             for rec in list(active):
                 try:
@@ -809,9 +1136,12 @@ def main(argv=None):
                     results[key] = final_rec
                 except Exception as exc:  # noqa: BLE001
                     log(f"❌ {key} 收尾异常：{exc}")
-                    final_rec = {k: rec.get(k) for k in ("case", "name", "job_id", "status",
-                                                         "elapsedS", "timeout", "taskOk", "runId",
-                                                         "runKey", "mode", "arm")}
+                    fallback_keys = ["case", "name", "job_id", "status", "elapsedS", "timeout",
+                                     "taskOk", "runId", "runKey", "mode", "arm"]
+                    if rec.get("route"):
+                        fallback_keys += ["route", "modeExpected", "shapeRoute",
+                                          "routeCheck", "modeCheck"]
+                    final_rec = {k: rec.get(k) for k in fallback_keys}
                     final_rec.update({"finalizeError": f"{exc}\n{traceback.format_exc()[:800]}",
                                       "taskOk": False, "assertOk": False})
                     results[key] = final_rec
@@ -865,12 +1195,40 @@ def main(argv=None):
     passed = [r for r in all_results if r.get("taskOk") and r.get("assertOk")]
     task_failed = [r for r in all_results if not r.get("taskOk")]
     assert_failed = [r for r in all_results if r.get("taskOk") and not r.get("assertOk")]
-    case_tiers = [dict({"case": r.get("case"), "runKey": _rid(r),
-                        "mode": r.get("mode") or None, "name": r.get("name")},
-                       **_tier_fields(r)) for r in all_results]
+    case_tiers = []
+    for r in all_results:
+        tier = {"case": r.get("case"), "runKey": _rid(r),
+                "mode": r.get("mode") or None, "name": r.get("name")}
+        if routes:
+            tier["route"] = r.get("route")
+            tier["shapeRoute"] = r.get("shapeRoute")
+        tier.update(_tier_fields(r))
+        case_tiers.append(tier)
     delivered = [t for t in case_tiers if t.get("bricks") is not None]
     target_met = [t for t in delivered if t.get("targetBlocksOk") is True]
     feature_met = [t for t in delivered if t.get("requirementOk")]
+    case_entries = []
+    for r in all_results:
+        # 路线臂的 arm 是 <route>-<mode>，不能误用真实 mode 当证据目录名
+        arm_for_path = (r.get("arm") or r.get("mode")) if routes else (r.get("mode") or r.get("arm"))
+        entry = {
+            "case": r.get("case"), "runKey": _rid(r), "mode": r.get("mode") or None,
+            "name": r.get("name"), "jobId": r.get("job_id"),
+            "runId": r.get("runId"), "status": r.get("status"), "outcome": r.get("outcome"),
+            "taskOk": r.get("taskOk"), "assertOk": r.get("assertOk"),
+            "elapsedS": r.get("elapsedFinal") or r.get("elapsedS"),
+            "modeCheck": r.get("modeCheck"),
+            "requirement": _tier_fields(r),
+            "paths": {
+                "json": os.path.relpath(record_path(outdir, {
+                    "id": r.get("case"), "arm": arm_for_path}), ROOT),
+            },
+        }
+        if routes:
+            entry["route"] = r.get("route")
+            entry["shapeRoute"] = r.get("shapeRoute")
+            entry["routeCheck"] = r.get("routeCheck")
+        case_entries.append(entry)
     summary = {
         "generatedAt": datetime.now().isoformat(timespec="seconds"),
         "baseUrl": args.base_url,
@@ -901,31 +1259,34 @@ def main(argv=None):
             "cases": case_tiers,
         },
         "boundaries": boundaries,
-        "cases": [{
-            "case": r.get("case"), "runKey": _rid(r), "mode": r.get("mode") or None,
-            "name": r.get("name"), "jobId": r.get("job_id"),
-            "runId": r.get("runId"), "status": r.get("status"), "outcome": r.get("outcome"),
-            "taskOk": r.get("taskOk"), "assertOk": r.get("assertOk"),
-            "elapsedS": r.get("elapsedFinal") or r.get("elapsedS"),
-            "modeCheck": r.get("modeCheck"),
-            "requirement": _tier_fields(r),
-            "paths": {
-                "json": os.path.relpath(record_path(outdir, {
-                    "id": r.get("case"), "arm": r.get("mode") or r.get("arm")}), ROOT),
-            },
-        } for r in all_results],
+        "cases": case_entries,
     }
+    if routes:
+        summary["routes"] = list(routes)
     atomic_write_json(os.path.join(outdir, "summary.json"), summary)
     with open(os.path.join(outdir, "summary.md"), "w", encoding="utf-8") as f:
         f.write(f"# 浏览器真实 LLM E2E 汇总\n\n生成时间：{summary['generatedAt']}\n\n")
-        f.write("| 案例 | 模式 | 名称 | job | run | 状态 | 结果 | 任务成功 | 断言通过 | 目标块数比 | 耗时(s) |\n")
-        f.write("|---|---|---|---|---|---|---|---|---|---|---|\n")
-        for r in all_results:
-            tier = _tier_fields(r)
-            f.write(f"| {r.get('case')} | {r.get('mode') or '—'} | {r.get('name')} | `{r.get('job_id')}` | `{r.get('runId')}` | "
-                    f"{r.get('status')} | {r.get('outcome')} | {r.get('taskOk')} | {r.get('assertOk')} | "
-                    f"{_ratio_text(tier.get('bricksRatio'))} | "
-                    f"{r.get('elapsedFinal') or r.get('elapsedS')} |\n")
+        if routes:
+            f.write(f"路线对照：{', '.join(routes)}（同题各臂相邻提交、奇偶交换先后；"
+                    "实测 shapeRoute 逐例核对）\n\n")
+            f.write("| 案例 | 路线 | 模式 | 名称 | job | run | 状态 | 结果 | 任务成功 | 断言通过 | 目标块数比 | 耗时(s) |\n")
+            f.write("|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+            for r in all_results:
+                tier = _tier_fields(r)
+                f.write(f"| {r.get('case')} | {r.get('route') or '—'} | {r.get('mode') or '—'} | "
+                        f"{r.get('name')} | `{r.get('job_id')}` | `{r.get('runId')}` | "
+                        f"{r.get('status')} | {r.get('outcome')} | {r.get('taskOk')} | {r.get('assertOk')} | "
+                        f"{_ratio_text(tier.get('bricksRatio'))} | "
+                        f"{r.get('elapsedFinal') or r.get('elapsedS')} |\n")
+        else:
+            f.write("| 案例 | 模式 | 名称 | job | run | 状态 | 结果 | 任务成功 | 断言通过 | 目标块数比 | 耗时(s) |\n")
+            f.write("|---|---|---|---|---|---|---|---|---|---|---|\n")
+            for r in all_results:
+                tier = _tier_fields(r)
+                f.write(f"| {r.get('case')} | {r.get('mode') or '—'} | {r.get('name')} | `{r.get('job_id')}` | `{r.get('runId')}` | "
+                        f"{r.get('status')} | {r.get('outcome')} | {r.get('taskOk')} | {r.get('assertOk')} | "
+                        f"{_ratio_text(tier.get('bricksRatio'))} | "
+                        f"{r.get('elapsedFinal') or r.get('elapsedS')} |\n")
         f.write(f"\n通过 {len(passed)}/{len(cases)}；任务失败 {summary['failedIds']}；"
                 f"任务成功但断言未过 {summary['assertFailedIds']}\n")
         f.write("\n## 需求达标档（判失败）\n\n")

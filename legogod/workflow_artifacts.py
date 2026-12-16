@@ -5,10 +5,12 @@
 import hashlib
 import json
 import os
+import re
 import sys
 
 from . import fallback as fb
 from . import revision_policy as rp
+from . import run_observability as obs
 from .agent import gen_viz
 from .geometry import SCHEMA_VERSION
 from .jsonutil import to_jsonable  # noqa: F401 - 同名导出保持兼容（实现见 jsonutil）
@@ -69,6 +71,47 @@ def version_design(chain, artifacts_dir, note="", cause=None):
     chain.emit("version", f"设计版本 {rev_id} 已保存（{note}）：{os.path.basename(path)}",
                {"revision": chain.revision, "revisionId": rev_id, "path": path})
     return rev_id
+
+
+def record_first_draw(chain, snapshot, artifacts_dir):
+    """首次画稿只读取证：落盘 first_draw_*.json 并返回 run 记录用的摘要元数据。
+
+    取证发生在规划完成后的第一个 draw 请求输出（任何反馈/重画/修订/保底之前）；
+    门禁未过/编译失败也保留可得几何，便于离线用冻结断言复算；不改生成流程。
+    """
+    payload = to_jsonable(dict(snapshot or {}), [], [])
+    payload["kind"] = "firstDraw"
+    payload["schemaVersion"] = 1
+    payload["runId"] = chain.run_id
+    model = payload.get("model") if isinstance(payload.get("model"), dict) else None
+    slug = str(payload.get("slug") or (model or {}).get("slug") or "model").lower()
+    slug = re.sub(r"[^a-z0-9-]+", "-", slug).strip("-") or "model"
+    os.makedirs(artifacts_dir, exist_ok=True)
+    path = os.path.join(artifacts_dir, f"first_draw_{slug}_{chain.run_id}.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    gate_errors = payload.get("gateErrors") or []
+    meta = {
+        "status": "recorded",
+        "request": payload.get("request"),
+        "attempt": payload.get("attempt"),
+        "action": payload.get("action"),
+        "outcome": payload.get("outcome"),
+        "compiled": bool(payload.get("compiled")),
+        "gateFailed": bool(payload.get("gateFailed")),
+        "gateErrorCount": len(gate_errors),
+        "gateErrors": [str(e)[:200] for e in gate_errors[:8]],
+        "evidence": os.path.basename(path),
+        "modelHash": model_hash(model) if model is not None else None,
+        "signature": payload.get("signature"),
+        "elapsedS": payload.get("elapsedS"),
+        "opsCount": len(payload.get("ops") or []),
+        "obligationFailed": list((payload.get("obligationResult") or {}).get("failed_ids") or []),
+    }
+    chain.first_draw = meta
+    chain.first_draw_path = path
+    chain.artifacts["first_draw"] = path
+    return meta
 
 
 def review_trust(chain):
@@ -395,6 +438,39 @@ def _emit_safely(chain, kind, text):
         pass
 
 
+def _shape_improve_record(chain):
+    """需求几何义务记录（仅启用改进时有内容；关闭时返回 None，旧记录不变）。"""
+    if not (getattr(chain, "improve_shape", False) or getattr(chain, "shape_obligations", None)
+            or getattr(chain, "obligation_checks", None)):
+        return None
+    obs = [{"id": o.get("id"), "kind": o.get("kind"), "label": o.get("label"),
+            "hard": bool(o.get("hard", True))}
+           for o in (getattr(chain, "shape_obligations", None) or []) if isinstance(o, dict)]
+    final = getattr(chain, "shape_quality", None)
+    final_summary = None
+    if isinstance(final, dict):
+        final_summary = {"ok": bool(final.get("ok")), "passed": final.get("passed"),
+                         "total": final.get("total"),
+                         "failedIds": list(final.get("failed_ids") or [])[:12]}
+    return {
+        "enabled": bool(getattr(chain, "improve_shape", False)),
+        "obligations": obs,
+        "planGaps": list(getattr(chain, "shape_plan_gaps", None) or [])[:12],
+        "checks": list(getattr(chain, "obligation_checks", None) or [])[-24:],
+        "final": final_summary,
+    }
+
+
+def _first_draw_record(chain):
+    """run 记录的首次画稿摘要：已记录则回写元数据，未记录但进入过造型阶段则标明缺失原因。"""
+    recorded = getattr(chain, "first_draw", None)
+    if isinstance(recorded, dict):
+        return dict(recorded)
+    if getattr(chain, "first_draw_started", False):
+        return {"status": "missing", "reason": "draw_request_without_output"}
+    return {"status": "missing", "reason": "draw_not_reached"}
+
+
 def build_run_record(chain, result, desc, mode, deadline_s, artifacts_dir, subprocess_mod):
     """组装并落盘 run_<id>.json 运行记录（拒绝、draw 尝试、结构快照与 A.2/A.3 可信度字段）。
 
@@ -429,8 +505,15 @@ def build_run_record(chain, result, desc, mode, deadline_s, artifacts_dir, subpr
         "artifacts": {k: os.path.basename(v) for k, v in chain.artifacts.items()},
         "elapsedS": result.get("elapsed_s"), "deadlineS": deadline_s,
         "orderEvents": list(getattr(chain, "order_events", None) or []),
-        "gateRegressions": int(getattr(chain, "gate_regressions", 0) or 0)}
+        "gateRegressions": int(getattr(chain, "gate_regressions", 0) or 0),
+        "firstDraw": _first_draw_record(chain)}
+    shape_block = _shape_improve_record(chain)
+    if shape_block is not None:
+        record["shapeImprove"] = shape_block
     record.update(record_trust_fields(chain, result.get("pieces")))
+    # 实验观测（仅实验入口/候选路线写入；默认生产运行记录不变）：路线、用量/费用、
+    # 逐次调用与采样参数、路线专属服务请求（图像/Mesh）。
+    record.update(obs.observability_fields(chain))
     snap = structure_snapshot(chain, result)
     if snap is not None:
         record["structureSnapshot"] = snap
