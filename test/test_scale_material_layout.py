@@ -55,10 +55,12 @@ class MaterialLayoutContractTest(unittest.TestCase):
                             old_round=self.empty_round, new_round=self.empty_round)
         self.assertTrue(os.path.isfile(layout["manifest"]), "manifest 必须落在布局约定处")
         self.assertTrue(os.path.isfile(layout["reviewSheet"]), "评审表必须落在布局约定处")
-        # manifest 内部登记的路径也要与布局一致（评审工具按它核对口径）
-        self.assertEqual(os.path.normpath(manifest["paths"]["manifest"]),
+        # manifest 内部登记的路径也要与布局一致（评审工具按它核对口径）。
+        # manifest["paths"] 存的是相对仓库根的路径（跨盘符时回退绝对路径），比较前按同一口径还原；
+        # 不能直接拿相对路径和绝对路径比（Linux 同盘符下 relpath 会成功，CI 上曾因此失败）。
+        self.assertEqual(os.path.normpath(os.path.join(ROOT, manifest["paths"]["manifest"])),
                          os.path.normpath(layout["manifest"]))
-        self.assertEqual(os.path.normpath(manifest["paths"]["reviewSheet"]),
+        self.assertEqual(os.path.normpath(os.path.join(ROOT, manifest["paths"]["reviewSheet"])),
                          os.path.normpath(layout["reviewSheet"]))
 
     def test_mode_views_writes_exactly_at_layout_paths(self):
