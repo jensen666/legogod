@@ -100,6 +100,11 @@ and corrected through numeric feedback, and later revisions that regress an alre
 These are generic semantic rules: no prebuilt geometry keyed by case number or keyword, and no extra model stages, candidate count,
 revision quota, or time limit are added. Set `LEGOGOD_SHAPE_IMPROVE=off` to restore the old behavior.
 
+The default vertical layer limit is 32: adjust it with `LEGOGOD_MAX_LAYERS` (valid 2–32; set `14` to restore the old 14-layer baseline).
+Only vertical layers are relaxed; the horizontal span and total voxel limits are unchanged.
+
+Target-block scale refinement (`LEGOGOD_SCALE_DETAIL`: deriving a voxel budget from "target about N bricks", planning main parts and attachments separately, and choosing tiling candidates within the target band) is implemented but **off by default**; it will not be enabled by default until full acceptance passes. Set it to `on` to try it. Set these variables before starting the service.
+
 ## Web and Android
 
 | Client | Capabilities | Notes |
