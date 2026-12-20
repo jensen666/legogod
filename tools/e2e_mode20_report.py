@@ -19,6 +19,9 @@
     出现视觉分，只作为模式路由异常单独披露，不进入主指标。
   - 高保真视觉分只认 run 记录 review / 任务 result.review / 断言 metrics.review_overall；
     走快速保底时高保真首次尝试的分数只来自首次尝试 run 记录（无则 null）。
+  - 高保真评审三态分开记录、分开披露（互不等价）：review_unavailable = 评审服务不可用
+    （没评审）；review_failed = 评审已执行但评分低于验收线 7 分（评过了但分不够，
+    不是评审不可用）；review_stale = 评审过期（最终稿哈希 ≠ 已评审稿哈希，证据链问题）。
   - draw 请求数 = 同一次运行内 drawAttempts[].request 累计编号的**最大值**（累计编号禁止求和，
     空列表=0）。跨尝试（首次高保真 + 快速保底）按各尝试分别取最大值后相加，并逐尝试留痕。
   - 评审/修订请求数：优先取记录里的显式计数；缺失时按 run 记录 timeline 的 review/revise
@@ -53,6 +56,9 @@ STATE_LABELS = {
 }
 # 目标块数比冻结容差（与 tools/e2e_assert_20.TARGET_RATIO_MIN 同一口径）。
 TARGET_RATIO_MIN = 0.5
+# 高保真视觉验收线（同一来源：legogod/prompts.py 的 FIDELITY_PASS = 7）。
+# 评分低于该线的评审属「review_failed：评过了但分不够」，不等于「评审不可用」。
+FIDELITY_PASS = 7
 # 通用底线失败项前缀（同 tools/e2e_assert.assert_generic 的失败文案）。
 GENERIC_ERROR_PREFIXES = (
     "运行未成功", "最终门禁重放未通过", "突显门禁带记录降级", "统一校验未通过",
@@ -309,6 +315,40 @@ def _attempts_from_mode_facts(items):
     return attempts
 
 
+def _review_states(result, run_record, mode):
+    """评审三态（直接从记录判定，语义同 tools/e2e_assert_mode20._mode_facts）：
+    review_unavailable=评审服务不可用（没评审）/ review_failed=评审已执行但未达标
+    （评过了但分不够）/ review_stale=评审过期（最终稿哈希 ≠ 已评审稿哈希）。"""
+    result = result if isinstance(result, dict) else {}
+    run_record = run_record if isinstance(run_record, dict) else {}
+    flag = _first(result.get("review_flag"), result.get("reviewFlag"),
+                  run_record.get("reviewFlag"), run_record.get("review_flag"))
+    unavailable = bool(result.get("review_unavailable") or result.get("reviewUnavailable")
+                       or run_record.get("reviewUnavailable")
+                       or run_record.get("review_unavailable")
+                       or flag == "review_unavailable")
+    failed = bool(result.get("review_failed") or run_record.get("review_failed")
+                  or flag == "review_failed")
+    stale = bool(result.get("review_stale") or result.get("reviewStale")
+                 or run_record.get("reviewStale") or run_record.get("review_stale")
+                 or flag == "review_stale")
+    has_review = bool(result.get("review") or run_record.get("review"))
+    if mode == "fast":
+        state = "not_reviewed"
+    elif stale:
+        state = "review_stale"
+    elif failed:
+        state = "review_failed"
+    elif unavailable:
+        state = "review_unavailable"
+    elif has_review:
+        state = "scored"
+    else:
+        state = "missing"
+    return {"reviewState": state, "reviewUnavailable": unavailable,
+            "reviewFailed": failed, "reviewStale": stale}
+
+
 def _mode_facts_view(facts):
     """断言模块 mode_facts 的报告视图（模式/评审/保底事实，供逐例并排核对）。"""
     if not isinstance(facts, dict) or not facts:
@@ -319,6 +359,11 @@ def _mode_facts_view(facts):
         "mode": facts.get("mode"), "outcome": facts.get("outcome"),
         "reviewPresent": bool(facts.get("review_present")),
         "reviewFlag": facts.get("review_flag"),
+        # 评审三态（分开披露：不可用 ≠ 已执行但未达标 ≠ 过期）
+        "reviewState": facts.get("review_state"),
+        "reviewUnavailable": bool(facts.get("review_unavailable")),
+        "reviewFailed": bool(facts.get("review_failed")),
+        "reviewStale": bool(facts.get("review_stale")),
         "reviseVisual": _as_int(facts.get("revise_visual")),
         "fallbackCount": _as_int(facts.get("fallback_count")),
         "attemptsDetailPresent": facts.get("attempts_detail_present"),
@@ -705,6 +750,9 @@ def _visual_state(mode, outcome, task_ok, metrics, result, run_record, attempt_r
             state["unexpectedVisualReviseCount"] = _as_int(revise_visual)
             notes.append(f"快速记录视觉修订 {_as_int(revise_visual)} 次（快速不评审、不修订）")
         return state
+    flag = _first(result.get("review_flag"), result.get("reviewFlag"),
+                  metrics.get("review_flag"), (run_record or {}).get("reviewFlag")
+                  if isinstance(run_record, dict) else None)
     if observed is not None:
         source = ("高保真首次尝试 run 记录" if score_of(first_record) is not None else
                   "run 记录 review" if score_of(run_record) is not None else
@@ -713,29 +761,46 @@ def _visual_state(mode, outcome, task_ok, metrics, result, run_record, attempt_r
         note = None
         if fallback_used and not task_ok:
             note = "高保真首次尝试未交付，分数来自该尝试 run 记录（非最终交付产物）"
-        return {"status": "scored", "score": observed, "source": source, "note": note}
-    flag = _first(result.get("review_flag"), result.get("reviewFlag"),
-                  metrics.get("review_flag"), (run_record or {}).get("reviewFlag")
-                  if isinstance(run_record, dict) else None)
+        state = {"status": "scored", "score": observed, "source": source, "note": note}
+        # 三态之一：评审确实执行过但分数没到验收线（review_failed），不是「评审不可用」。
+        if _is_number(observed) and observed < FIDELITY_PASS:
+            state["belowPassLine"] = True
+            state["passLine"] = FIDELITY_PASS
+            state["reviewState"] = "review_failed"
+            state["note"] = ((note + "；") if note else "") + (
+                f"视觉评分 {observed} < 验收线 {FIDELITY_PASS}"
+                "（评审已执行但未达标，不是评审不可用）")
+            notes.append(f"高保真视觉分 {observed} 低于验收线 {FIDELITY_PASS}"
+                         "（有评审但未达标，按降级交付处理）")
+        return state
     if fallback_used and task_ok and any(a.get("ok") is False for a in attempts):
         note = "高保真首次尝试硬失败，未产出最终稿，无视觉分（不得补 0）"
         notes.append(note)
         return {"status": "not_delivered", "score": None, "source": None, "note": note}
+    # 三态分流：评审不可用（没评审）/ 评审已执行但未达标（评过了，分不够）/ 评审过期（证据链）。
     if flag == "review_unavailable":
-        note = "视觉评审不可用（review_unavailable），无分数（不编造）"
+        note = "视觉评审不可用（review_unavailable，评审服务不可用），无分数（不编造）"
+        status = "unavailable"
     elif flag == "review_failed":
-        note = "视觉评审未达标（review_failed）但分数未落盘"
+        note = ("视觉评审已执行但未达标（review_failed，评分低于验收线 "
+                f"{FIDELITY_PASS}），不是评审不可用；最终稿无有效达标评审")
+        status = "not_qualified"
     elif flag == "review_stale":
-        note = "评审已过期（review_stale），最终稿无有效复审分"
+        note = ("评审已过期（review_stale，最终稿哈希 ≠ 已评审稿哈希），"
+                "最终稿无有效复审分；不是评审不可用")
+        status = "stale"
     elif task_ok is not True:
         note = "任务未成功，无高保真视觉分"
+        status = "missing"
     else:
         note = "交付例缺少视觉分且无不可用说明（记录不完整）"
+        status = "missing"
     if (mode_facts or {}).get("reviewPresent"):
         note += "；评审记录存在但无可核对分数"
     notes.append("高保真视觉分缺失：" + note)
-    return {"status": "unavailable" if flag == "review_unavailable" else "missing",
-            "score": None, "source": None, "note": note}
+    return {"status": status, "score": None, "source": None, "note": note,
+            "reviewState": flag if flag in ("review_unavailable", "review_failed",
+                                            "review_stale") else None}
 
 
 def _delivery_source(mode, outcome, attempts):
@@ -878,6 +943,11 @@ def extract_arm(case_id, mode, record_path, round_env):
     mode_check = raw.get("modeCheck") if isinstance(raw.get("modeCheck"), dict) else None
     mode_policy = raw.get("modePolicy") if isinstance(raw.get("modePolicy"), dict) else None
     mode_facts = _mode_facts_view(mode_facts_raw)
+    if mode_facts is not None and mode_facts.get("reviewState") is None:
+        # 旧的内联断言 metrics 没有三态字段（断言链升级前落盘）：按记录如实补判三态，
+        # 不推断「评审不可用」，缺标记就写缺证据。
+        mode_facts.update(_review_states(result, run_record, mode))
+        mode_facts["reviewStateSource"] = "record"
     if runner_arm and runner_arm != mode:
         notes.append(f"运行器记录 arm={runner_arm!r} 与臂目录 mode={mode!r} 不一致"
                      "（模式路由需核查）")

@@ -37,14 +37,17 @@ def contract_enabled():
 
 
 def target_blocks_for(plan, desc):
-    """目标块数解析（与 plan_scale.metrics 同源同优先级）：规划 targetBlocks 优先，
-    缺省时从需求原文「目标 N 块」/「目标约 N 块」补出；都没有则返回 None（契约跳过规模检查）。"""
-    target = plan_scale._as_int((plan or {}).get("targetBlocks"))
-    if target is None:
-        try:
-            target = plan_scale.parse_target_blocks(desc)
-        except Exception:  # noqa: BLE001 - 解析失败按缺目标处理，不阻塞主链
-            target = None
+    """目标块数解析（与 plan_scale.metrics 同源同口径）：**只认需求原文**。
+
+    需求 §三.1「目标以用户原文为准，不能用模型下调后的数字计算达标率」
+    「未指定块数时保持原有自动规划，不擅自加入目标」：原文没有目标就返回 None
+    （契约跳过规模检查），**不回落到规划自报的 targetBlocks**——那会让模型
+    自报的数字变成达标基准，既可能虚假达标，也会给无目标任务凭空加上规模约束。
+    """
+    try:
+        target = plan_scale.parse_target_blocks(desc)
+    except Exception:  # noqa: BLE001 - 解析失败按缺目标处理，不阻塞主链
+        target = None
     if target is not None and target > 0:
         return target
     return None

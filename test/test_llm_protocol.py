@@ -197,6 +197,7 @@ class ReasoningCallbackTest(unittest.TestCase):
         blk.assert_called_once()
         st.assert_not_called()
 
+
     def test_stream_path_without_reasoning_emits_nothing(self):
         """服务商不返回推理时一个事件都不发（界面完全隐藏该区域）。"""
         seen = []
@@ -227,6 +228,58 @@ class ReasoningCallbackTest(unittest.TestCase):
                            on_reasoning=lambda t, e: seen.append(t))
         self.assertEqual(out["requests"], 2)
         self.assertEqual(seen, ["回退推理"])
+
+
+class NoCredentialsProtocolTest(unittest.TestCase):
+    """无 .env / 无凭据环境（如公开 CI）：mock 掉 _request 后单测不得因协议判定去校验凭据。"""
+
+    def setUp(self):
+        self._saved_config = llm._CONFIG
+        llm._CONFIG = None
+        self._env = mock.patch.dict(os.environ, {
+            "LEGOGOD_BASE_URL": "", "LEGOGOD_API_KEY": "",
+            "LEGOGOD_API_KEY_FILE": "", "LEGOGOD_MODEL": "",
+            "LEGOGOD_PROTOCOL": "",
+        })
+        self._env.start()
+        self._load_env = mock.patch.object(llm, "_load_env", lambda *a, **k: None)
+        self._load_env.start()
+
+    def tearDown(self):
+        self._load_env.stop()
+        self._env.stop()
+        llm._CONFIG = self._saved_config
+
+    def test_block_mocked_request_needs_no_config(self):
+        class _Resp:
+            def __enter__(self_inner):
+                return self_inner
+
+            def __exit__(self_inner, *a):
+                return False
+
+            def read(self_inner):
+                return json.dumps({"choices": [{"message": {"content": "OK"},
+                                                "finish_reason": "stop"}]}).encode()
+
+        with mock.patch.object(llm, "_request", return_value=_Resp()):
+            out = llm.chat([{"role": "user", "content": "hi"}], verbose=False)
+        self.assertEqual(out["content"], "OK")
+
+    def test_stream_mocked_request_needs_no_config(self):
+        lines = [b'data: {"choices":[{"delta":{"content":"A"}}]}\n', b"data: [DONE]\n"]
+
+        class _Resp:
+            def __enter__(self_inner):
+                return iter(lines)
+
+            def __exit__(self_inner, *a):
+                return False
+
+        with mock.patch.object(llm, "_request", return_value=_Resp()):
+            out = llm.chat([{"role": "user", "content": "hi"}], verbose=False,
+                           on_progress=lambda t, e: None)
+        self.assertEqual(out["content"], "A")
 
 
 if __name__ == "__main__":

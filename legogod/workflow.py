@@ -30,6 +30,8 @@ from .workflow_review import refresh_stale_review
 
 TOTAL_BUDGET_S, MODEL_STOP_S = 1800, 90
 SOLVE_RESERVE_S, ARTIFACT_RESERVE_S = 60, 30
+# 单次求解预算保持 60s：离线实测 9/10 基线 1–48s 已给出结论，加时只增加失败耗时；
+# 预算浪费改由 tiler 修复（无合格解时不被受控细分 15s 提前截断、悬吊严格重试同预算内完成）。
 SOLVE_BUDGET_S, REVISE_GATE_S = 60, 4 * 60
 
 MAX_PHASE_REQUESTS = 2
@@ -339,6 +341,13 @@ class _Chain:
             pass
         except Exception as e:  # noqa: BLE001 - 一致性检查不得让规划阶段崩溃
             self.emit("error", f"规划一致性检查异常（不阻断）：{e}")
+        try:
+            from . import scale_detail
+            errs += list(scale_detail.check_plan(self, args) or [])
+        except ImportError:
+            pass
+        except Exception as e:  # noqa: BLE001 - 规模规划检查不得让规划阶段崩溃
+            self.emit("error", f"规模规划检查异常（不阻断）：{e}")
         return errs
 
     def _check_save_schema(self, args, action=None):
@@ -416,20 +425,57 @@ class _Chain:
         self.begin_phase("solve")
         self.emit("tool", f"运行求解（预算 {SOLVE_BUDGET_S} 秒）")
         try:
-            sol, failure = self.solve_fn(
-                self.model, sorted(self.model["layers"], key=lambda l: l["y"]),
+            solve_kwargs = dict(
                 deadline=budget_end, validate_fn=validate_solution,
                 log=lambda s: self.emit("solver", s), should_stop=self.cancel.is_set,
                 on_progress=solver_progress(self.log_fn),
             )
+            target_blocks = self._target_blocks()
+            if target_blocks is not None:
+                solve_kwargs["target_blocks"] = target_blocks
+            try:
+                sol, failure = self.solve_fn(
+                    self.model, sorted(self.model["layers"], key=lambda l: l["y"]),
+                    **solve_kwargs)
+            except TypeError as e:
+                # 注入的自定义求解器可能不认识新参数：去掉后重试一次（不掩盖其它 TypeError）
+                if target_blocks is None or "target_blocks" not in str(e):
+                    raise
+                solve_kwargs.pop("target_blocks")
+                sol, failure = self.solve_fn(
+                    self.model, sorted(self.model["layers"], key=lambda l: l["y"]),
+                    **solve_kwargs)
         except tiler.TilerCancelled:
             raise CancelledError() from None
         self.emit("tool", f"求解结束：{'成功' if sol is not None else '失败（' + (failure or {}).get('kind', '?') + '）'}")
         return sol, failure
 
+    def _target_blocks(self):
+        """本任务的目标块数 N（仅在目标规模开关开启时传给求解器做区间择优）。
+
+        关闭开关时返回 None，求解器沿用既有行为（首个合格候选立即返回）。
+        """
+        try:
+            from . import scale_detail
+            if not scale_detail.enabled():
+                return None
+            return scale_detail.target_blocks_for(self)
+        except Exception:  # noqa: BLE001 - 目标解析失败不得影响求解
+            return None
+
     def _finish_success(self, sol):
         refresh_stale_review(self, ARTIFACTS_DIR)
         wa.finalize_review_trust(self)
+        # 记录目标块数择优/定向铺法的依据（需求 §三.5「记录…实际块数」证据）
+        try:
+            sel = (sol or {}).get("targetSelection")
+            if isinstance(sel, dict):
+                self.target_selection = dict(sel)
+            unit_check = (sol or {}).get("unitRatioCheck")
+            if isinstance(unit_check, dict):
+                self.unit_ratio_check = dict(unit_check)
+        except Exception:  # noqa: BLE001 - 记录不得影响交付
+            pass
         arts = wa.make_artifacts(self, sol, ARTIFACTS_DIR, VIZ_DIR, subprocess, GenerationFailure)
         self.solved = (sol, sol.get("validation") or {})
         self.emit("result", f"完成：{self.model['name']}，{len(sol['steps'])} 块零件（r{self.revision:03d}）",

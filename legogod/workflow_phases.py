@@ -10,6 +10,7 @@ from . import draw_budget as dbudget
 from . import part_binding as pb
 from . import revision_hints as rh
 from . import revision_policy as rp
+from . import scale_detail
 from . import shape_improve
 from .workflow_draw import run_draw_phase  # noqa: F401 - 兼容导出
 from . import structure_candidates as sc
@@ -47,6 +48,7 @@ def plan_and_draw(chain):
 def run_plan_phase(chain, intro=None):
     """执行 plan_design 规划阶段（允许最多一次 ask_user 追问）。"""
     guide = shape_improve.prepare_plan(chain)
+    scale_guide = scale_detail.prepare_plan(chain)
     base_intro = intro or (
         "阶段：plan_design。请先做规划（只规划不画图）：输出 {\"action\":\"plan_design\",\"args\":{…}}，"
         "必须包含 features、structure、grid、layers、estimatedVoxels 和 parts 部位清单"
@@ -55,6 +57,8 @@ def run_plan_phase(chain, intro=None):
         "不要写 boxes 或 coreBoxes）。")
     if guide:
         base_intro += "\n\n" + guide
+    if scale_guide:
+        base_intro += "\n\n" + scale_guide
     chain.begin_phase("plan", base_intro)
     while True:
         r = chain.model_turn({"plan_design", "ask_user"}, chain._check_plan_schema)
@@ -67,12 +71,24 @@ def run_plan_phase(chain, intro=None):
         chain.plan = args
         chain.parts_norm = chain._parsed_parts
         chain._parsed_parts = None
+        # 部位命名可识别性归一化：墙体类部位必须能按名字被义务检查与验收断言定位
+        # （只改 name，不改 id/几何/role；改名写进运行记录）。
+        try:
+            from . import part_naming
+            chain.parts_norm, renamed = part_naming.normalize_parts(chain.parts_norm)
+            if renamed:
+                chain.emit("plan", "部位命名归一化："
+                           + "；".join("「%s」→「%s」" % (r["from"], r["to"]) for r in renamed),
+                           {"partNamingNormalized": renamed})
+        except Exception as exc:  # noqa: BLE001 - 归一化异常不改变主链
+            chain.emit("error", f"部位命名归一化异常（按原名继续）：{exc}")
         chain.emit("plan", f"规划确认：{args['grid']['w']}×{args['grid']['d']} × {args['layers']} 层，"
                            f"预估 {args['estimatedVoxels']} 体素；部位清单 "
                            + "、".join(f"{p['id']}({p['name']})" for p in chain.parts_norm),
                    {"plan": {k: v for k, v in args.items() if k != "parts"},
                     "parts": [{k: p[k] for k in dc.PART_KEYS} for p in chain.parts_norm]})
         shape_improve.after_plan(chain, args)
+        scale_detail.after_plan(chain, args)
         return args
 
 

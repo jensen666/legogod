@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -58,7 +59,14 @@ def case_env_snapshot():
         return dict(_ENV_CACHE)
     snap = {"modelName": os.environ.get("LEGOGOD_MODEL"), "modelConfigured": None,
             "codeHead": None, "codeHeadShort": None, "worktreeDirty": None,
-            "geometryContract": None, "python": sys.version.split()[0],
+            "geometryContract": None,
+            # 跑批器进程自己的环境值：与服务端子进程无关，不能当开关生效证据。
+            # LEGOGOD_SCALE_DETAIL 只注入服务端子进程（tools/e2e_round.py::_service_env），
+            # 这里读到的永远是跑批器自身的值；服务端实际生效值见逐题 scaleDetailEffective。
+            "scaleDetailRunnerEnv": None,
+            "scaleDetailRunnerEnvNote": "跑批器进程自身的环境值，不代表服务端生效值；"
+                                        "服务端生效值见逐题证据 scaleDetailEffective",
+            "shapeImprove": None, "python": sys.version.split()[0],
             "note": None}
     notes = []
     try:
@@ -87,6 +95,16 @@ def case_env_snapshot():
         snap["geometryContract"] = "on" if contract_enabled() else "off"
     except Exception as exc:  # noqa: BLE001
         notes.append(f"几何契约开关读取失败：{type(exc).__name__}: {exc}")
+    try:
+        from legogod.scale_detail import enabled as scale_detail_enabled
+        snap["scaleDetailRunnerEnv"] = "on" if scale_detail_enabled() else "off"
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"目标规模开关读取失败：{type(exc).__name__}: {exc}")
+    try:
+        from legogod.shape_improve import enabled as shape_improve_enabled
+        snap["shapeImprove"] = "on" if shape_improve_enabled() else "off"
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"初稿造型改进开关读取失败：{type(exc).__name__}: {exc}")
     snap["note"] = "；".join(notes) or None
     _ENV_CACHE.update(snap)
     return dict(snap)
@@ -211,6 +229,362 @@ def shot(page, path):
         return f"screenshot failed: {exc}"
 
 
+# ---------------------------------------------------------------- 3D 工作室真实交互
+# 需求 §四「必做」第 3 条：真实浏览器必须实际操作 3D 视图并核对产物。
+# 原实现只统计 canvas 个数并取前 240 字文本：既没点过任何控件，也无法证明画布已渲染
+# （三个 canvas 一直挂在 DOM 里，隐藏面板的也计数），更没读过零件清单与拼装步骤内容。
+# 这里改为：清掉 sessionStorage 的工作室状态并 reload，再逐个 tab 真实点击、等画布真的有
+# 尺寸、拖拽旋转 + 滚轮缩放、读零件清单表、点「下一步」推进拼装步骤，逐步截图留证。
+_STUDIO_TAB_MODEL = '[data-el="tab-model"]'
+_STUDIO_TAB_PARTS = '[data-el="tab-parts"]'
+_STUDIO_TAB_BUILD = '[data-el="tab-build"]'
+_STUDIO_CANVAS_MODEL = '[data-el="canvas-model"]'
+_STUDIO_CANVAS_PARTS = '[data-el="canvas-parts"]'
+_STUDIO_CANVAS_BUILD = '[data-el="canvas-build"]'
+_STUDIO_STEP_CLICKS = 3  # 拼装模拟连点「下一步」的次数：足以证明步号会推进
+
+
+def _canvas_fingerprint(locator):
+    """canvas 渲染指纹（元素截图的字节哈希）。
+
+    WebGL canvas 没开 preserveDrawingBuffer，toDataURL 取不到稳定画面，
+    因此改用元素截图的字节哈希：画面变了哈希就会变，可证明「真的渲染了并被操作改变」。
+    """
+    try:
+        data = locator.screenshot()
+    except Exception as exc:  # noqa: BLE001 - 截图失败只记原因，不中断取证
+        return {"error": str(exc)[:200]}
+    return {"bytes": len(data), "hash": hashlib.sha256(data).hexdigest()[:16]}
+
+
+def _wait_canvas_sized(page, selector, timeout_ms=25000):
+    """等 canvas 真的有尺寸。
+
+    只数 canvas 个数不能证明已渲染（隐藏面板里的 canvas 也在 DOM 里），
+    这里要求 offsetWidth/offsetHeight 都大于 0，即该面板真的可见并已布局。
+    """
+    page.wait_for_function(
+        """(sel) => {
+            const c = document.querySelector(sel);
+            return !!c && c.offsetWidth > 0 && c.offsetHeight > 0;
+        }""", arg=selector, timeout=timeout_ms)
+
+
+def _step_total(text):
+    """从「3 / 120」这类步号里取总步数（取不到记 None）。"""
+    if not text:
+        return None
+    try:
+        return int(str(text).split("/")[-1].strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_build_state(page):
+    """读拼装模拟的步号与步骤信息（步骤信息取前 200 字，便于离线核对）。"""
+    return page.evaluate("""() => ({
+        stepnum: (document.querySelector('[data-el="stepnum"]') || {}).textContent || '',
+        stepinfo: ((document.querySelector('[data-el="stepinfo"]') || {}).textContent || '')
+            .replace(/\\s+/g, ' ').trim().slice(0, 200),
+        slider: (document.querySelector('[data-el="slider"]') || {}).value || '',
+    })""")
+
+
+def studio_interactions(page, job_id, case_dir):
+    """真实操作 3D 工作室并逐项留证（目标模型旋转缩放 / 零件清单 / 拼装步骤推进）。
+
+    返回 {"ok", "errors", "model", "parts", "build", "shots", "stateReset"}；
+    errors 非空即表示 3D 证据不完整或不自洽（由 finalize_case 记为失败原因）。
+    """
+    checks = {"ok": False, "errors": [], "model": {}, "parts": {}, "build": {},
+              "shots": [], "stateReset": False}
+
+    # 1) 复位工作室状态：sessionStorage 里存着上次的内部 Tab 与拼装步数
+    #    （web/pages/job.js 的 legogod-studio-<jobId>），不清会停在别的面板、无法从头走一遍。
+    try:
+        page.evaluate("(key) => { try { sessionStorage.removeItem(key); } catch (e) {} }",
+                      f"legogod-studio-{job_id}")
+        page.reload(wait_until="load")
+        page.wait_for_selector("[data-pane]", timeout=30000)
+        page.wait_for_timeout(1500)
+        checks["stateReset"] = True
+    except Exception as exc:  # noqa: BLE001
+        checks["errors"].append(f"工作室状态复位失败：{str(exc)[:200]}")
+
+    # 2) 目标模型：真实拖拽旋转 + 滚轮缩放（用画布像素指纹变化证明确实被操作了）
+    model = checks["model"]
+    try:
+        page.click(_STUDIO_TAB_MODEL, timeout=15000)
+        _wait_canvas_sized(page, _STUDIO_CANVAS_MODEL)
+        canvas = page.locator(_STUDIO_CANVAS_MODEL)
+        box = canvas.bounding_box() or {}
+        model["canvasSize"] = {"width": box.get("width"), "height": box.get("height")}
+        before = _canvas_fingerprint(canvas)
+        cx = (box.get("x") or 0) + (box.get("width") or 0) / 2
+        cy = (box.get("y") or 0) + (box.get("height") or 0) / 2
+        page.mouse.move(cx, cy)
+        page.mouse.down()
+        page.mouse.move(cx + 150, cy + 60, steps=12)
+        page.mouse.up()
+        page.wait_for_timeout(800)  # 等阻尼衰减后画面稳定再取指纹
+        after_rotate = _canvas_fingerprint(canvas)
+        page.mouse.move(cx, cy)
+        page.mouse.wheel(0, -400)
+        page.wait_for_timeout(800)
+        after_zoom = _canvas_fingerprint(canvas)
+        model["before"] = before
+        model["afterRotate"] = after_rotate
+        model["afterZoom"] = after_zoom
+        model["rotated"] = bool(before.get("hash")) and before["hash"] != after_rotate.get("hash")
+        model["zoomed"] = bool(after_rotate.get("hash")) and after_rotate["hash"] != after_zoom.get("hash")
+        if not model["rotated"]:
+            checks["errors"].append("目标模型拖拽后画布像素未变化：3D 视图未真正渲染或控件无效")
+        if not model["zoomed"]:
+            checks["errors"].append("目标模型滚轮后画布像素未变化：缩放未生效")
+        checks["shots"].append(shot(page, os.path.join(case_dir, "03-studio-model.png")))
+    except Exception as exc:  # noqa: BLE001
+        model["error"] = str(exc)[:300]
+        checks["errors"].append(f"目标模型交互失败：{str(exc)[:200]}")
+
+    # 3) 零件库：读零件清单表（行数与每行文本），这是「作品实际用了哪些零件」的唯一页面来源
+    parts = checks["parts"]
+    try:
+        page.click(_STUDIO_TAB_PARTS, timeout=15000)
+        _wait_canvas_sized(page, _STUDIO_CANVAS_PARTS)
+        parts["canvas"] = _canvas_fingerprint(page.locator(_STUDIO_CANVAS_PARTS))
+        parts["table"] = page.evaluate("""() => {
+            const tb = document.querySelector('[data-el="parts-tbody"]');
+            if (!tb) {
+                return {present: false, rows: 0, dataRows: 0, hasTotal: false,
+                        totalPieces: null, usageSum: 0, rowTexts: [], meta: ''};
+            }
+            const rows = [...tb.querySelectorAll('tr')].map(tr =>
+                [...tr.querySelectorAll('td')].map(td => (td.textContent || '').trim()));
+            // 末行是「合计」：本方案用量列即总块数；其余行是本方案用到的零件
+            let totalAt = -1;
+            rows.forEach((r, i) => { if (/合计/.test(r[0] || '')) totalAt = i; });
+            const data = totalAt >= 0 ? rows.slice(0, totalAt).concat(rows.slice(totalAt + 1)) : rows;
+            const num = v => {
+                const n = parseInt(String(v == null ? '' : v).replace(/[^0-9-]/g, ''), 10);
+                return isNaN(n) ? null : n;
+            };
+            const usageSum = data.reduce((a, r) => a + (num(r[4]) || 0), 0);
+            const totalRow = totalAt >= 0 ? rows[totalAt] : null;
+            return {
+                present: true,
+                rows: rows.length,
+                dataRows: data.length,
+                hasTotal: totalAt >= 0,
+                totalPieces: totalRow ? num(totalRow[totalRow.length - 1]) : null,
+                usageSum: usageSum,
+                rowTexts: rows.map(r => r.join(' | ')),
+                meta: (document.querySelector('[data-el="parts-meta"]') || {}).textContent || '',
+            };
+        }""")
+        checks["shots"].append(shot(page, os.path.join(case_dir, "03-studio-parts.png")))
+    except Exception as exc:  # noqa: BLE001
+        parts["error"] = str(exc)[:300]
+        checks["errors"].append(f"零件库交互失败：{str(exc)[:200]}")
+
+    # 4) 拼装模拟：点「下一步」若干次，读步号与步骤信息的变化（证明拼装步骤真的在推进）
+    build = checks["build"]
+    try:
+        page.click(_STUDIO_TAB_BUILD, timeout=15000)
+        _wait_canvas_sized(page, _STUDIO_CANVAS_BUILD)
+        build["before"] = _read_build_state(page)
+        clicks = 0
+        for _ in range(_STUDIO_STEP_CLICKS):
+            page.click('[data-el="next"]', timeout=15000)
+            page.wait_for_timeout(400)
+            clicks += 1
+        build["after"] = _read_build_state(page)
+        build["clicks"] = clicks
+        build["advanced"] = build["before"].get("stepnum") != build["after"].get("stepnum")
+        build["totalSteps"] = _step_total(build["after"].get("stepnum"))
+        if not build["advanced"]:
+            checks["errors"].append("点「下一步」后步号未变化：拼装模拟未响应")
+        checks["shots"].append(shot(page, os.path.join(case_dir, "03-studio-build.png")))
+    except Exception as exc:  # noqa: BLE001
+        build["error"] = str(exc)[:300]
+        checks["errors"].append(f"拼装模拟交互失败：{str(exc)[:200]}")
+
+    checks["ok"] = not checks["errors"]
+    return checks
+
+
+def _load_solution_snapshot(result):
+    """读取本地方案 JSON（solution.steps / solution.usage）作为交叉核对的第二来源。
+
+    返回 (快照, 说明)；文件缺失或读不到时快照为 None，说明里写清原因（不猜）。
+    """
+    name = (result or {}).get("solution_path")
+    if not name:
+        return None, "结果里没有 solution_path"
+    path = os.path.join(ROOT, "artifacts", os.path.basename(str(name)))
+    if not os.path.isfile(path):
+        return None, f"本地方案文件不存在：{path}"
+    try:
+        with open(path, encoding="utf-8") as f:
+            sol = json.load(f)
+    except (OSError, ValueError) as exc:
+        return None, f"本地方案文件读取失败：{exc}"
+    usage = sol.get("usage") or {}
+    usage_sum = 0
+    for value in usage.values():
+        try:
+            usage_sum += int(value)
+        except (TypeError, ValueError):
+            pass
+    return {"steps": len(sol.get("steps") or []), "usageKinds": len(usage),
+            "usageSum": usage_sum}, "已读取本地方案文件"
+
+
+def studio_cross_check(studio, result, steps_pieces=None, solution_snap=None):
+    """把浏览器读到的零件清单/拼装步骤数与服务端方案交叉核对。
+
+    服务端口径：/api/job 的 result.pieces（= solution.steps 长度）与 result.usage（零件用量表）；
+    steps_pieces 是拼装步骤页的条目数（li[data-piece] 计数）；
+    solution_snap 是本地方案 JSON 的原始 steps/usage。
+    件数对不上、步骤条数对不上、页面没有任何零件/步骤，一律记为失败原因。
+    """
+    errors = []
+    result = result or {}
+    pieces = result.get("pieces")
+    usage = result.get("usage") or {}
+    usage_sum = 0
+    for value in usage.values():
+        try:
+            usage_sum += int(value)
+        except (TypeError, ValueError):
+            pass
+    table = (studio.get("parts") or {}).get("table") or {}
+    build = studio.get("build") or {}
+    detail = {
+        "serverPieces": pieces,
+        "serverUsageKinds": len(usage),
+        "serverUsageSum": usage_sum,
+        "pagePartsRows": table.get("dataRows"),
+        "pagePartsUsageSum": table.get("usageSum"),
+        "pagePartsTotalPieces": table.get("totalPieces"),
+        "pageStepTotal": build.get("totalSteps"),
+        "pageStepNumBefore": (build.get("before") or {}).get("stepnum"),
+        "pageStepNumAfter": (build.get("after") or {}).get("stepnum"),
+        "pageStepsListPieces": steps_pieces,
+        "solutionFile": solution_snap,
+    }
+    if not table.get("present"):
+        errors.append("零件清单页没有 parts-tbody：页面没有任何零件")
+    elif not table.get("dataRows"):
+        errors.append("零件清单页没有任何零件行")
+    if build.get("totalSteps") is None:
+        errors.append("拼装模拟读不到总步数：拼装步骤可能未加载")
+    if steps_pieces is None:
+        errors.append("拼装步骤页没有条目：拼装步骤可能未加载")
+    if pieces is None:
+        errors.append("服务端结果没有 pieces（无法交叉核对件数）")
+    else:
+        if table.get("totalPieces") is not None and table["totalPieces"] != pieces:
+            errors.append(f"零件清单合计 {table['totalPieces']} 块与服务端 pieces={pieces} 不一致")
+        if table.get("usageSum") is not None and table["usageSum"] != pieces:
+            errors.append(f"零件清单用量合计 {table['usageSum']} 块与服务端 pieces={pieces} 不一致")
+        if usage_sum and usage_sum != pieces:
+            errors.append(f"服务端 usage 计数合计 {usage_sum} 与 pieces={pieces} 不一致")
+        if build.get("totalSteps") is not None and build["totalSteps"] != pieces:
+            errors.append(f"拼装模拟总步数 {build['totalSteps']} 与服务端 pieces={pieces} 不一致")
+        if steps_pieces is not None and steps_pieces != pieces:
+            errors.append(f"拼装步骤列表 {steps_pieces} 条与服务端 pieces={pieces} 不一致")
+    if solution_snap:
+        if solution_snap.get("steps") is not None and pieces is not None \
+                and solution_snap["steps"] != pieces:
+            errors.append(f"本地方案 steps={solution_snap['steps']} 与服务端 pieces={pieces} 不一致")
+        if solution_snap.get("usageSum") and pieces is not None \
+                and solution_snap["usageSum"] != pieces:
+            errors.append(f"本地方案 usage 合计 {solution_snap['usageSum']} 与服务端 pieces={pieces} 不一致")
+    return {"ok": not errors, "errors": errors, "detail": detail}
+
+
+def _studio_checks(rec, tabs, case_dir, result):
+    """汇总 3D 工作室证据并落盘 <case_dir>/studio-checks.json。
+
+    产物：{"ok", "errors", "interaction", "crossCheck", "solutionFile", "shots"}；
+    ok 为 False 表示 3D 证据缺失或与服务端方案不一致（由 finalize_case 记为失败原因）。
+    """
+    studio = ((tabs.get("studio") or {}).get("interactions")) or None
+    if studio is None:
+        # 没有交互证据：任务未成功时作品页本来就没有成品（如实记跳过，不算失败）；
+        # 任务成功却没有 3D 工作室则是真缺口，记为失败。
+        errors = []
+        skipped = None
+        if rec.get("taskOk"):
+            errors.append("任务成功但作品页没有 3D 工作室：无法核对 3D 产物")
+        else:
+            skipped = "任务未成功（作品页无成品，3D 工作室未挂载）"
+        out = {"ok": False if errors else None, "skipped": skipped, "errors": errors,
+               "interaction": None, "crossCheck": None, "shots": []}
+        atomic_write_json(os.path.join(case_dir, "studio-checks.json"), out)
+        return out
+    steps_pieces = (tabs.get("steps") or {}).get("pieces")
+    solution_snap, solution_note = _load_solution_snapshot(result)
+    cross = studio_cross_check(studio, result, steps_pieces, solution_snap)
+    errors = list(studio.get("errors") or []) + list(cross.get("errors") or [])
+    out = {
+        "ok": not errors,
+        "errors": errors,
+        "interaction": {"stateReset": studio.get("stateReset"), "model": studio.get("model"),
+                        "parts": studio.get("parts"), "build": studio.get("build")},
+        "crossCheck": cross,
+        "solutionFile": solution_snap,
+        "solutionNote": solution_note,
+        "stepsPieces": steps_pieces,
+        "shots": studio.get("shots"),
+    }
+    atomic_write_json(os.path.join(case_dir, "studio-checks.json"), out)
+    return out
+
+
+def scale_detail_effective(job):
+    """判定规模开关在服务端是否实际生效（不是读跑批器自己的进程环境）。
+
+    legogod/ 下没有端点直接暴露开关值，只能从运行记录反推：
+    开关开启时规划阶段会下发规模规划引导并要求模型回填 estimatedParts，
+    方案里因此出现 estimatedParts；关闭时规划引导为空，estimatedParts 恒为空，
+    partRatio（actualParts/estimatedParts）也无从计算。
+    因此 estimatedParts 非空 ⇒ 生效；estimatedParts 为空且能取到 actualParts ⇒ 未生效；
+    两者都取不到 ⇒ unknown（不猜）。判定依据一并留证。
+    """
+    result = (job or {}).get("result") or {}
+    record = result.get("run_record") if isinstance(result.get("run_record"), dict) else {}
+    metrics = record.get("scaleMetrics")
+    if not isinstance(metrics, dict):
+        metrics = result.get("scaleMetrics") if isinstance(result.get("scaleMetrics"), dict) else None
+    reason = record.get("scaleMetricsReason") or result.get("scaleMetricsReason")
+    basis = {
+        "source": "GET /api/job/<id> → result.run_record.scaleMetrics",
+        "scaleMetricsPresent": metrics is not None,
+        "estimatedParts": (metrics or {}).get("estimatedParts"),
+        "partRatio": (metrics or {}).get("partRatio"),
+        "actualParts": (metrics or {}).get("actualParts"),
+        "targetBlocks": (metrics or {}).get("targetBlocks"),
+        "scaleMetricsReason": reason,
+    }
+    if metrics is None:
+        value = "unknown"
+        why = "运行记录没有 scaleMetrics（任务未产出规模指标或记录缺失）"
+    elif basis["estimatedParts"] is not None:
+        value = "on"
+        why = ("规划阶段回填了 estimatedParts（规模规划引导已下发），"
+               f"partRatio={basis['partRatio']}")
+    elif basis["actualParts"] is not None:
+        value = "off"
+        why = "estimatedParts 为空且实际零件数存在：规划引导未下发，开关未生效"
+    else:
+        value = "unknown"
+        why = "scaleMetrics 里既无 estimatedParts 也无 actualParts，无法判定"
+    return {"value": value, "reason": why, "basis": basis,
+            "note": "服务端未提供直接暴露开关的端点，此判定由运行记录反推，"
+                    "依据见 basis；requested（注入值）不等于 effective（生效值）"}
+
+
 def parse_routes(spec):
     """解析 --routes（如 "A,B" / ("A", "C")）：只允许 A-E，去空白、转大写、保序去重。
 
@@ -274,6 +648,11 @@ def parse_cases(spec, modes=None, routes=None):
         from tools.e2e_cases_mode20 import all_m_cases, find_m_case
     except ImportError:
         all_m_cases = find_m_case = None
+    # S 组（S16/S17/S18）半目标规模对照案例单源，容错导入（不进正式 40 题分母）。
+    try:
+        from tools.e2e_cases_scale import all_scale_cases, find_scale_case
+    except ImportError:
+        all_scale_cases = find_scale_case = None
     pool = list(all_cases()) + list(all_g_cases())
     if all_n_cases is not None:
         pool += list(all_n_cases())
@@ -281,6 +660,8 @@ def parse_cases(spec, modes=None, routes=None):
         pool += list(all_r_cases())
     if all_m_cases is not None:
         pool += list(all_m_cases())
+    if all_scale_cases is not None:
+        pool += list(all_scale_cases())
     picked = []
     for part in spec.split(","):
         part = part.strip()
@@ -304,6 +685,8 @@ def parse_cases(spec, modes=None, routes=None):
                 case = find_r_case(part)
             if not case and find_m_case is not None:
                 case = find_m_case(part)
+            if not case and find_scale_case is not None:
+                case = find_scale_case(part)
             if not case:
                 raise SystemExit(f"未知案例：{part}")
             picked.append(case)
@@ -314,6 +697,7 @@ def parse_cases(spec, modes=None, routes=None):
             seen.add(c["id"])
             out.append(c)
     has_m = any(c["id"].upper().startswith("M") for c in out)
+    has_dual = any(_is_dual_mode_case(c) for c in out)
     routes = parse_routes(routes)
     if routes is None:
         # 旧行为（无 --routes）：M 组默认双模式，其他案例扁平；保持不变
@@ -321,8 +705,8 @@ def parse_cases(spec, modes=None, routes=None):
             # 只给 M 案例时默认跑两臂，避免忘记 --modes 却只跑一半
             modes = ("fast", "fidelity")
         if modes:
-            if not has_m:
-                raise SystemExit("--modes 只适用于 M 组双模式案例")
+            if not has_dual:
+                raise SystemExit("--modes 只适用于 M 组（正式双模式）或 S 组（半目标对照）案例")
             out = _expand_mode_arms(out, modes)
         return out
     if not out:
@@ -340,16 +724,28 @@ def parse_cases(spec, modes=None, routes=None):
 
 MODE_ARMS = ("fast", "fidelity")
 
+# 支持双模式臂的案例组前缀：M = 正式 40 题对照，S = 半目标规模对照（不进正式分母）。
+DUAL_MODE_PREFIXES = ("M", "S")
+
+
+def _is_dual_mode_case(case):
+    """该案例是否支持双模式臂（M 组 / S 组）。"""
+    cid = str((case or {}).get("id") or "").upper()
+    return bool(cid) and cid[0] in DUAL_MODE_PREFIXES
+
 
 def _expand_mode_arms(cases, modes):
-    """把每个 M 案例展开成 arm 条目：同一案例两臂相邻，奇偶案例交换先后。"""
+    """把每个双模式案例展开成 arm 条目：同一案例两臂相邻，奇偶案例交换先后。
+
+    双模式组 = M 组（M01–M20 正式对照）与 S 组（S16/S17/S18 半目标对照）。
+    """
     arms = [m for m in (modes or ()) if m in MODE_ARMS]
     if not arms:
         raise SystemExit(f"--modes 只能取 {MODE_ARMS} 中的值")
     expanded = []
     for idx, case in enumerate(cases):
-        if not case["id"].upper().startswith("M"):
-            raise SystemExit("--modes 只适用于 M 组双模式案例")
+        if not _is_dual_mode_case(case):
+            raise SystemExit("--modes 只适用于 M 组（正式双模式）或 S 组（半目标对照）案例")
         order = list(arms) if idx % 2 == 0 else list(reversed(arms))
         for arm in order:
             item = dict(case)
@@ -390,6 +786,11 @@ def _expand_route_arms(cases, routes, modes=None):
     return expanded
 
 
+def run_key(case):
+    """案例的稳定标识：优先 runKey，其次题号（模块级，供复跑逻辑复用）。"""
+    return case.get("runKey") or case["id"]
+
+
 def record_path(outdir, case):
     """单例记录落盘路径：M 组/路线臂按 <out>/<CASE>/<arm>/<CASE>.json，旧案例保持扁平路径。"""
     if case.get("arm"):
@@ -402,6 +803,87 @@ def case_dir_for(outdir, case):
     if case.get("arm"):
         return os.path.join(outdir, case["id"], case["arm"])
     return os.path.join(outdir, case["id"])
+
+
+def run_case_serial(ctx, base_url, case, outdir, timeout_s, poll_s=5.0):
+    """串行跑完单个案例（环境原因复跑用）：提交 → 轮询到结束 → 收尾取证。
+
+    复跑走的是与首跑完全相同的链路（同一浏览器上下文、同一服务、同一用例），
+    因此属于「同条件复跑」；调用方负责把首跑的失败记录归档留证。
+    """
+    case_dir = case_dir_for(outdir, case)
+    os.makedirs(case_dir, exist_ok=True)
+    rec = start_case(ctx, base_url, case, outdir, timeout_s)
+    rec["baseUrl"] = base_url
+    rec["caseDir"] = case_dir
+    rec["runKey"] = case.get("runKey") or case["id"]
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if poll_case(rec, timeout_s):
+            break
+        time.sleep(poll_s)
+    return finalize_case(rec, outdir, case_dir)
+
+
+def retry_rate_limited(ctx, base_url, cases, results, outdir, timeout_s, poll_s=5.0,
+                       rounds=0, cooldown=0.0, log=None):
+    """对因模型端点 429 失败的任务做同条件复跑，返回复跑留痕列表。
+
+    纪律：模型端点限流是**环境原因**而非产品缺陷，可同条件复跑并披露；
+    但**绝不静默丢弃失败样本**——首跑失败记录先归档留证，复跑记录带
+    envRetried/envRetryPass 标记，并汇总进轮次摘要供报告披露。
+    """
+    log = log or (lambda *a, **k: None)
+    env_retry_log = []
+    env_rounds = max(0, int(rounds or 0))
+    for rnd in range(1, env_rounds + 1):
+        limited = [c for c in cases if is_rate_limited(results.get(run_key(c)) or {})]
+        if not limited:
+            break
+        log(f"♻ 环境复跑第 {rnd}/{env_rounds} 轮：{len(limited)} 个 429 限流任务"
+            f"（{', '.join(run_key(c) for c in limited)}），冷却 {cooldown:.0f}s")
+        for c in limited:
+            p = record_path(outdir, c)
+            cdir = case_dir_for(outdir, c)
+            os.makedirs(cdir, exist_ok=True)
+            if os.path.isfile(p):
+                shutil.copy2(p, os.path.join(cdir, "env-failed-r%d.json" % rnd))
+                os.remove(p)
+        time.sleep(max(0.0, cooldown))
+        for c in limited:
+            key = run_key(c)
+            try:
+                final_rec = run_case_serial(ctx, base_url, c, outdir, timeout_s, poll_s)
+            except Exception as exc:  # noqa: BLE001
+                log(f"❌ {key} 环境复跑失败：{exc}")
+                final_rec = {"case": c["id"], "runKey": key, "name": c.get("name"),
+                             "mode": c.get("arm"), "status": "submit_failed",
+                             "error": "%s\n%s" % (exc, traceback.format_exc()[:800]),
+                             "elapsedS": 0, "taskOk": False, "assertOk": False}
+            final_rec["envRetried"] = True
+            final_rec["envRetryPass"] = rnd
+            final_rec["envRetryReason"] = "model-endpoint-429"
+            results[key] = final_rec
+            atomic_write_json(record_path(outdir, c), final_rec)
+            log(f"♻ {key} 环境复跑完成 status={final_rec.get('status')} "
+                f"taskOk={final_rec.get('taskOk')} assertOk={final_rec.get('assertOk')}")
+        env_retry_log.append({"pass": rnd, "count": len(limited),
+                              "cases": [c["id"] for c in limited],
+                              "arms": [c.get("arm") for c in limited]})
+    return env_retry_log
+
+
+def is_rate_limited(rec):
+    """记录是否因模型端点限流（HTTP 429 / Too Many Requests）失败。
+
+    这类是**环境原因**（服务端限流），不是产品缺陷：按验收纪律可同条件复跑并披露，
+    不得计入产品失败。产品自身失败（几何不合格、门禁不过等）不走这条路径。
+    """
+    if not isinstance(rec, dict):
+        return False
+    blob = json.dumps(rec, ensure_ascii=False)
+    return ("HTTP Error 429" in blob) or ("Too Many Requests" in blob) \
+        or ("\"status\": 429" in blob) or ("status=429" in blob)
 
 
 # ---------------------------------------------------------------- 提交与轮询
@@ -755,6 +1237,13 @@ def finalize_case(rec, outdir, case_dir):
         # 路线臂：以最终 /api/job 快照的实际 shapeRoute 为准（提交时值另存 jobShapeRouteAtSubmit）
         rec["shapeRoute"] = job.get("shapeRoute")
 
+    # ---------- 规模开关的服务端生效值 ----------
+    # 逐题 env 快照里的开关值读的是跑批器自己的进程环境（LEGOGOD_SCALE_DETAIL 只注入
+    # 服务端子进程），恒为 off，不能当开关证据；这里改从服务端运行记录反推生效值。
+    rec["scaleDetailEffective"] = scale_detail_effective(job)
+    # 同时并入逐题 env 快照（case_env_snapshot 返回的是副本，不会污染 20 例共享缓存）
+    rec["env"]["scaleDetailEffective"] = rec["scaleDetailEffective"]
+
     # ---------- 工作台结果态 ----------
     shots = []
     try:
@@ -810,11 +1299,16 @@ def finalize_case(rec, outdir, case_dir):
                             "|| document.querySelector('[data-pane]').textContent.includes('零件库')",
                             timeout=25000)
                         page.wait_for_timeout(1200)
+                        # 需求 §四「必做」第 3 条：真实操作 3D 视图（旋转/缩放/零件清单/拼装步骤），
+                        # 光数 canvas 个数证明不了渲染过，也读不到零件与步骤内容。
+                        studio = studio_interactions(page, rec["job_id"], case_dir)
+                        shots.extend(studio.get("shots") or [])
                         tabs["studio"] = page.evaluate("""() => ({
                             canvases: document.querySelectorAll('[data-pane] canvas').length,
                             tables: document.querySelectorAll('[data-pane] table').length,
                             text: (document.querySelector('[data-pane]').textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 240),
                         })""")
+                        tabs["studio"]["interactions"] = studio
                         shots.append(shot(page, os.path.join(case_dir, fname)))
                     elif tab == "steps":
                         page.wait_for_function(
@@ -846,6 +1340,12 @@ def finalize_case(rec, outdir, case_dir):
         rec["ui"]["detailError"] = str(exc)[:300]
     rec["tabs"] = tabs
     rec["screenshots"] = shots
+
+    # ---------- 3D 工作室取证与产物交叉核对 ----------
+    # 交互证据（真实点击/拖拽/滚轮/读表）要与服务端方案对齐：
+    # 浏览器读到的零件件数、拼装步骤条数必须等于服务端 pieces（= solution.steps 长度），
+    # 对不上或页面空空如也一律记为失败原因，不静默通过。
+    rec["studioChecks"] = _studio_checks(rec, tabs, case_dir, result)
 
     # ---------- 页面错误采集器 ----------
     try:
@@ -914,6 +1414,18 @@ def finalize_case(rec, outdir, case_dir):
             metrics["mode_policy"] = rec["modePolicy"]
         if policy_errors:
             rec["assertOk"] = False
+
+    # ---------- 3D 工作室证据：交互缺失或与方案不一致都算失败 ----------
+    studio_checks = rec.get("studioChecks") or {}
+    if studio_checks.get("ok") is False:
+        rec["assertOk"] = False
+        rec["studioCheckError"] = "；".join(studio_checks.get("errors") or [])[:600]
+        metrics = (rec.get("assertion") or {}).get("metrics")
+        if isinstance(metrics, dict):
+            metrics.setdefault("assertion_errors", []).extend(studio_checks.get("errors") or [])
+            metrics["assertion_ok"] = False
+            metrics["studio_checks"] = {"ok": False,
+                                        "errors": list(studio_checks.get("errors") or [])[:10]}
 
     # ---------- 实际交付来源（追溯最终产物来自哪次尝试） ----------
     outcome = result.get("outcome")
@@ -1033,6 +1545,12 @@ def main(argv=None):
     ap.add_argument("--skip-boundaries", action="store_true")
     ap.add_argument("--allow-failures", action="store_true")
     ap.add_argument("--browser-path", default=None)
+    ap.add_argument("--stagger", type=float, default=0.0,
+                    help="相邻任务提交的错峰间隔（秒）：降低模型端点瞬时并发，避免 429 限流")
+    ap.add_argument("--env-retry-rounds", type=int, default=0,
+                    help="因模型端点限流（HTTP 429）等环境原因失败的任务，同条件复跑的轮数")
+    ap.add_argument("--env-retry-cooldown", type=float, default=180.0,
+                    help="环境原因复跑前的冷却时间（秒）")
     args = ap.parse_args(argv)
 
     modes = None
@@ -1059,9 +1577,6 @@ def main(argv=None):
         return 2
 
     from playwright.sync_api import sync_playwright
-
-    def run_key(case):
-        return case.get("runKey") or case["id"]
 
     results = {}
     if args.resume:
@@ -1091,6 +1606,9 @@ def main(argv=None):
         while pending or active:
             while pending and len(active) < args.concurrency:
                 case = pending.pop(0)
+                if args.stagger > 0:
+                    # 错峰提交：避免多个任务同时打模型端点触发 429 限流
+                    time.sleep(args.stagger)
                 case_dir = case_dir_for(outdir, case)
                 os.makedirs(case_dir, exist_ok=True)
                 key = run_key(case)
@@ -1163,6 +1681,12 @@ def main(argv=None):
                     f"耗时={(final_rec.get('elapsedFinal') or final_rec.get('elapsedS'))}s")
             if active:
                 time.sleep(args.poll)
+
+        # ---------- 环境原因（模型端点 429）同条件复跑 ----------
+        env_retry_log = retry_rate_limited(
+            ctx, args.base_url, cases, results, outdir, args.timeout, args.poll,
+            getattr(args, "env_retry_rounds", 0),
+            getattr(args, "env_retry_cooldown", 0.0), log)
 
         boundaries = None
         if not args.skip_boundaries:
@@ -1240,6 +1764,10 @@ def main(argv=None):
         "assertFailed": len(assert_failed),
         "failedIds": [_rid(r) for r in task_failed],
         "assertFailedIds": [_rid(r) for r in assert_failed],
+        # 环境原因（模型端点限流）失败的任务：单列披露，不与产品失败混为一谈
+        "envRateLimited": [_rid(r) for r in all_results if is_rate_limited(r)],
+        # 同条件复跑留痕：每一轮复跑了哪些任务（原失败记录在 <CASE>/<arm>/env-failed-r*.json）
+        "envRetryPasses": env_retry_log,
         "modes": list(modes) if modes else None,
         # 复杂度分两层展示：需求达标档判失败；能力回归档只记录对比。
         "requirementTier": {
@@ -1289,6 +1817,9 @@ def main(argv=None):
                         f"{r.get('elapsedFinal') or r.get('elapsedS')} |\n")
         f.write(f"\n通过 {len(passed)}/{len(cases)}；任务失败 {summary['failedIds']}；"
                 f"任务成功但断言未过 {summary['assertFailedIds']}\n")
+        if summary.get("envRateLimited"):
+            f.write(f"\n环境原因失败（模型端点限流 HTTP 429，可同条件复跑并披露）："
+                    f"{summary['envRateLimited']}\n")
         f.write("\n## 需求达标档（判失败）\n\n")
         f.write(f"目标块数比规则：{summary['requirementTier']['targetRatioRule']}；"
                 f"有交付 {len(delivered)} 例中目标块数达标 {len(target_met)} 例，"

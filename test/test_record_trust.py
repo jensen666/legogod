@@ -139,10 +139,13 @@ class ReviewHashTrustTest(IsolatedArtifactsTest):
         self.assertIsInstance(replay["ok"], bool)
         self.assertIsInstance(replay["affectedPartCount"], int)
         self.assertIsInstance(replay["errorCellCount"], int)
-        # 规模指标：targetBlocks 来自规划，bricks/actualParts 来自求解产物
+        # 规模指标：目标块数只认需求原文（需求 §三.1），本例原文没有目标 →
+        # 没有目标（规划自报的 48 不得成为达标基准）；块数与体素证据仍要完整。
         metrics = record["scaleMetrics"]
         self.assertIsNotNone(metrics, record.get("scaleMetricsReason"))
-        self.assertEqual(metrics["targetBlocks"], 48)
+        self.assertIsNone(metrics["targetBlocks"])
+        self.assertIsNone(metrics["targetBlocksRatio"])
+        self.assertEqual(metrics["targetBlocksStatus"], "none")
         self.assertEqual(metrics["bricks"], result["pieces"])
         self.assertEqual(metrics["actualParts"], result["pieces"])
         self.assertTrue(record["revisionChain"])

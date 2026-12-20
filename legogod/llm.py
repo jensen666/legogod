@@ -9,6 +9,7 @@
 #   由调用方并入「每阶段最多 2 次实际请求」的预算。
 import json, os, re, threading, time, urllib.request, urllib.error
 from .paths import ENV_FILE
+from . import llm_anthropic
 
 # 不内置任何第三方模型默认值：公开版要求用户显式配置 LEGOGOD_MODEL，
 # 避免把某一服务商的模型名当成项目约定（不同端点支持的模型名不同）。
@@ -18,6 +19,10 @@ _CONFIG = None
 # 未配置时不做限制（由所用服务端点自行校验），配置后未列入的模型一律拒绝，
 # 防止误用未授权模型产生费用。示例见 .env.example。
 ENV_ALLOWED_MODELS = "LEGOGOD_ALLOWED_MODELS"
+# 凭据惰性读取：允许把 API Key 指向一个**文件路径**（每请求前重读），
+# 供长跑批场景使用短效 token（如桌面端 OAuth accessToken 约 8 小时过期）。
+# 文件不存在或读不到时回退到环境变量本身的值（启动时快照）。
+ENV_API_KEY_FILE = "LEGOGOD_API_KEY_FILE"
 # 推理原文回调最小间隔（秒）：比正文的 1.0s 更密，逐字增长才看得出来
 REASONING_MIN_INTERVAL = 0.35
 
@@ -61,18 +66,39 @@ def _load_env(path=ENV_FILE):
                 os.environ.setdefault(k.strip(), v.strip())
 
 
+def api_key():
+    """当前使用的 API Key。
+
+    若设置了 `LEGOGOD_API_KEY_FILE`，则**每次调用都重读该文件**——长跑批场景
+    的凭据可能是短效 token（如桌面端 OAuth accessToken 约 8 小时过期），
+    启动时把值固化进环境变量会在跑批中途 401，把「环境过期」误记成产品缺陷。
+    文件缺失/读不到时回退到环境变量里的值（启动时快照）。
+    """
+    path = (os.environ.get(ENV_API_KEY_FILE) or "").strip()
+    if path:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                val = fh.read().strip()
+            if val:
+                return val
+        except OSError:
+            pass
+    return os.environ.get("LEGOGOD_API_KEY", "")
+
+
 def config():
     """LLM 配置（延迟到首次请求时读取并校验；import 本模块不再要求已配置）。
 
     - 环境变量：LEGOGOD_BASE_URL / LEGOGOD_API_KEY 必填，LEGOGOD_MODEL 可选；
+    - LEGOGOD_API_KEY_FILE 指向的文件会被**每次请求前重读**（短效凭据用）；
     - 校验失败在首次调用时抛 RuntimeError，纯静态接口（如 /api/parts）不再被连坐。
     """
     global _CONFIG
     if _CONFIG is None:
         _load_env()
         base_url = os.environ.get("LEGOGOD_BASE_URL", "")
-        api_key = os.environ.get("LEGOGOD_API_KEY", "")
-        if not (base_url and api_key):
+        key = api_key()
+        if not (base_url and key):
             raise RuntimeError(
                 "请先设置环境变量 LEGOGOD_BASE_URL 与 LEGOGOD_API_KEY"
                 "（本地 .env 已配好，勿提交；参见 .env.example）")
@@ -81,7 +107,10 @@ def config():
             raise RuntimeError(
                 "请设置环境变量 LEGOGOD_MODEL 为你的服务端支持的对话模型名"
                 "（OpenAI 兼容端点；参见 .env.example）")
-        _CONFIG = {"base_url": base_url, "api_key": api_key, "model": model}
+        protocol = llm_anthropic.protocol_of(
+            base_url, os.environ.get(llm_anthropic.ENV_PROTOCOL))
+        _CONFIG = {"base_url": base_url, "api_key": key, "model": model,
+                   "protocol": protocol}
     return _CONFIG
 
 
@@ -128,11 +157,18 @@ def _request(body, timeout):
     if not model_allowed(model):
         raise RuntimeError(
             f"模型 {model!r} 不在允许清单内（LEGOGOD_ALLOWED_MODELS）；本次请求已拒绝，未发出")
+    protocol = cfg.get("protocol") or llm_anthropic.PROTO_OPENAI
+    url = llm_anthropic.endpoint_for(cfg["base_url"], protocol)
+    payload = llm_anthropic.build_request(body, protocol) \
+        if protocol == llm_anthropic.PROTO_ANTHROPIC else body
+    # 凭据每次重读（短效 token 的长跑批场景）
+    headers = llm_anthropic.headers_for(protocol, api_key(),
+                                         stream=bool(body.get("stream")))
+    headers["User-Agent"] = "legogod/1.0"
+    if protocol != llm_anthropic.PROTO_ANTHROPIC:
+        headers["Accept"] = "text/event-stream" if body.get("stream") else "application/json"
     req = urllib.request.Request(
-        cfg["base_url"] + "/chat/completions", data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {cfg['api_key']}",
-                 "User-Agent": "legogod/1.0",
-                 "Accept": "text/event-stream" if body.get("stream") else "application/json"},
+        url, data=json.dumps(payload).encode(), headers=headers,
     )
     return urllib.request.urlopen(req, timeout=timeout)
 
@@ -142,6 +178,14 @@ def _chat_block(body, timeout, verbose):
     t0 = time.time()
     with _request(body, timeout) as r:
         data = json.loads(r.read().decode())
+    protocol = _current_protocol()
+    if protocol == llm_anthropic.PROTO_ANTHROPIC:
+        content, reasoning, finish, usage = llm_anthropic.parse_block(data)
+        _set_last_usage(usage or {})
+        if verbose:
+            print(f"  [api] {time.time() - t0:.1f}s, finish={finish}, "
+                  f"usage={usage.get('completion_tokens')} tokens")
+        return content, reasoning, finish, 1
     _set_last_usage(data.get("usage") or {})
     msg = data["choices"][0]["message"]
     if verbose:
@@ -174,6 +218,8 @@ def _chat_stream(body, timeout, verbose, on_progress, deadline=None, on_reasonin
     received = False
     last_cb = 0.0
     last_rz = 0.0
+    protocol = _current_protocol()
+    anthropic = protocol == llm_anthropic.PROTO_ANTHROPIC
     try:
         with _request(body, timeout) as r:
             for raw in r:
@@ -189,20 +235,36 @@ def _chat_stream(body, timeout, verbose, on_progress, deadline=None, on_reasonin
                     obj = json.loads(payload)
                 except ValueError:
                     continue
-                ch = (obj.get("choices") or [{}])[0]
-                if isinstance(obj.get("usage"), dict) and obj["usage"]:
-                    # 服务端在末尾 chunk 带回 usage（计费字段由各服务端自行命名）；缺省则记未知
-                    usage = obj["usage"]
-                delta = ch.get("delta") or {}
-                if delta.get("content"):
-                    chunks.append(delta["content"])
-                    received = True
-                if delta.get("reasoning_content"):
-                    reasoning.append(delta["reasoning_content"])
-                    received = True
-                if ch.get("finish_reason"):
-                    finish = ch["finish_reason"]
-                    received = True
+                if anthropic:
+                    # Anthropic 事件结构与 OpenAI 不同，但对外契约一致：
+                    # 正文增量 / 推理增量 / finish / usage 各自归位。
+                    c_delta, r_delta, f, u = llm_anthropic.parse_stream_event(obj)
+                    if c_delta:
+                        chunks.append(c_delta)
+                        received = True
+                    if r_delta:
+                        reasoning.append(r_delta)
+                        received = True
+                    if f:
+                        finish = f
+                        received = True
+                    if isinstance(u, dict) and u:
+                        usage = llm_anthropic.normalize_usage(u)
+                else:
+                    ch = (obj.get("choices") or [{}])[0]
+                    if isinstance(obj.get("usage"), dict) and obj["usage"]:
+                        # 服务端在末尾 chunk 带回 usage（计费字段由各服务端自行命名）；缺省则记未知
+                        usage = obj["usage"]
+                    delta = ch.get("delta") or {}
+                    if delta.get("content"):
+                        chunks.append(delta["content"])
+                        received = True
+                    if delta.get("reasoning_content"):
+                        reasoning.append(delta["reasoning_content"])
+                        received = True
+                    if ch.get("finish_reason"):
+                        finish = ch["finish_reason"]
+                        received = True
                 now = time.time()
                 if on_progress and now - last_cb >= 1.0:
                     last_cb = now
@@ -234,6 +296,21 @@ def _default_model():
         return _CONFIG["model"]
     _load_env()
     return os.environ.get("LEGOGOD_MODEL") or MODEL_DEFAULT
+
+
+def _current_protocol():
+    """当前对话协议：已配置时取配置值；无 .env/无凭据的离线单测环境默认 OpenAI。
+
+    凭据校验只在 `_request()` 真正发起请求时执行；解析响应时不得因缺少配置再次抛错
+    （mock 了 `_request` 的单元测试与无 .env 的公开 CI 都依赖这一点）。
+    """
+    if _CONFIG is not None:
+        return _CONFIG.get("protocol") or llm_anthropic.PROTO_OPENAI
+    try:
+        cfg = config()
+    except RuntimeError:
+        return llm_anthropic.PROTO_OPENAI
+    return cfg.get("protocol") or llm_anthropic.PROTO_OPENAI
 
 
 def _chat_impl(messages, max_tokens=16384, temperature=0.2, timeout=600, verbose=True,

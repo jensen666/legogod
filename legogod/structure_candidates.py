@@ -12,17 +12,27 @@
 # 依赖方向：顶层只依赖 geometry/parts_library/support_reasons，其余模块延迟导入。
 # ============================================================
 import os
+import re
 import time
 
 from .geometry import solid_cells_of_model
 from .tiler_repair import analyze_disconnected
-from .support_reasons import REASON_BRICK, REASON_GROUND, REASON_SLOPE_ROOT
+from .support_reasons import (REASON_BRICK, REASON_COLOR, REASON_GROUND,
+                              REASON_SLOPE_ROOT)
 
 # 候选数与时间上限：候选数、单次求解时间、总候选时间都有硬上限（防候选爆炸/取消失效）。
 MAX_MODEL_CANDIDATES = 3
-MAX_ADDED_CELLS = 48
-MAX_CANDIDATE_SOLVE_S = 15.0
-MAX_TOTAL_CANDIDATE_S = 30.0
+# 覆盖失败按「候选锚点逐个试」搜索（M06 25 格 y=0 层只有个别锚点可行），最多试 24 个。
+MAX_COVERAGE_CANDIDATES = 24
+MAX_ADDED_CELLS = 160
+# 求解预算（2026-12-19 第四轮）：真实失败里大量「候选已改善/可解，但 15s 不够用」被误拒
+# （M14 高保真断连、M12/M20 悬吊候选全落 solve_timeout）。候选求解单次放宽到 45s、
+# 总预算 90s，仍受全局 hard_deadline 约束；只在原有失败路径上追加，不影响成功任务耗时。
+MAX_CANDIDATE_SOLVE_S = 45.0
+MAX_TOTAL_CANDIDATE_S = 90.0
+# 模型空间候选在 class2 只改桥接/锚点：允许「部分进展」提交并回主循环重求解的最大次数
+# （每次必须让游离零件数严格下降或把失败类型推进到下一类，避免原地打转）。
+MAX_MODEL_COMMITS = 4
 # solution 空间候选只改铺法：整轮开启跨缝合并优先 / 只开合并优先（不产生模型补丁）。
 SOLUTION_VARIANTS = ({"border_first": True, "merge_first_all": True},
                      {"merge_first_all": True})
@@ -66,7 +76,10 @@ def generate_model_candidates(model, failure, parts_norm=None, assignment=None,
         if not reasons:
             from .agent import support_reasons_for_cells
             reasons = support_reasons_for_cells(model, _failure_cells(failure)) or {}
-        codes = [c for c in (REASON_SLOPE_ROOT, REASON_BRICK, REASON_GROUND) if c in reasons]
+        # color_fragment 的根因同属「悬挑格下方没有可承托实体」：补接地支撑柱后该格可自撑，
+        # 1×1 同色砖即可铺；ground_reachability 同理。只补空列、不改已有几何/弧度/颜色。
+        codes = [c for c in (REASON_SLOPE_ROOT, REASON_BRICK, REASON_COLOR, REASON_GROUND)
+                 if c in reasons]
         if codes:
             adds, seen = [], set()
             for code in codes:
@@ -103,7 +116,11 @@ def generate_model_candidates(model, failure, parts_norm=None, assignment=None,
             cell = (int(raw[0]), int(raw[1]), int(raw[2]))
             if cell in solid or not (0 <= cell[1] < n_layers):
                 continue
-            adds.append({"cell": cell, "part": default_part, "reasonCode": None})
+            # 跨缝桥接格优先归到它正下方承托格所属部位（该砖压在谁上面就归谁），
+            # 否则集中塞进 default_part 容易把大部位的门禁轮廓撑坏（M01 第二轮
+            # gate_regressed 的主因）；下方无归属时回退默认部位。
+            owner = (assignment or {}).get((cell[0], cell[1] - 1, cell[2]))
+            adds.append({"cell": cell, "part": owner or default_part, "reasonCode": None})
             if len(adds) >= MAX_ADDED_CELLS:
                 break
         if adds:
@@ -112,6 +129,28 @@ def generate_model_candidates(model, failure, parts_norm=None, assignment=None,
     elif kind == "suspension":
         info = (failure or {}).get("info") or {}
         locks = info.get("lockCells") or (failure or {}).get("window_cells") or []
+        # 首选：把吊挂核心砖从下方接地（在锁扣格正下方补支撑柱，直到底部已有实体），
+        # 让该簇不再进入「顶部悬吊」判定。M12 三桅船、M20 航天飞机实测 3–4 格即可救回。
+        ground, seen_g = [], set()
+        for raw in locks:
+            x, y, z = int(raw[0]), int(raw[1]), int(raw[2])
+            owner = (assignment or {}).get((x, y, z)) or default_part
+            yy = y - 1
+            while yy >= 0 and (x, yy, z) not in solid:
+                cell = (x, yy, z)
+                if cell not in seen_g:
+                    seen_g.add(cell)
+                    ground.append({"cell": cell, "part": owner, "reasonCode": "ground_hanging"})
+                yy -= 1
+                if len(ground) >= MAX_ADDED_CELLS:
+                    break
+            if len(ground) >= MAX_ADDED_CELLS:
+                break
+        if ground:
+            out.append({"space": "model", "family": "ground_hanging", "adds": ground,
+                        "description": f"在悬吊锁扣格 {len(locks)} 处正下方补接地支撑柱 "
+                                       f"{len(ground)} 格，让吊挂核心砖改为落地承托"})
+        # 兼容回退：锁扣格正下方已有实体/无法补柱时，尝试加宽咬合面
         adds, seen = [], set()
         for raw in locks:
             x, y, z = int(raw[0]), int(raw[1]), int(raw[2])
@@ -128,19 +167,53 @@ def generate_model_candidates(model, failure, parts_norm=None, assignment=None,
         if adds:
             out.append({"space": "model", "family": "lock_widen", "adds": adds,
                         "description": f"在锁扣凸点上方补 {len(adds)} 格加宽咬合面"})
+    elif kind == "coverage":
+        # 覆盖失败：逐格尝试在上层（y+1）补一个锚点/连接格，给铺砖器更多可承托放置。
+        # M06 小树 y=0 的 25 格根盘只有个别锚点（实测 (2,4)）能让精确覆盖可解。
+        fy = (failure or {}).get("layer")
+        if isinstance(fy, int) and 0 <= fy + 1 < n_layers and 0 <= fy < n_layers:
+            below_typed = {}
+            for L in model.get("layers") or []:
+                if L.get("y") == fy:
+                    for z, row in enumerate(L.get("rows") or []):
+                        for x, ch in enumerate(row):
+                            if ch != ".":
+                                below_typed[(x, z)] = ch
+            coords = sorted(below_typed)
+            # 优先试内部/有上方空位且不是边角的格子，保持确定性顺序
+            for (x, z) in coords[:MAX_COVERAGE_CANDIDATES]:
+                cell = (x, fy + 1, z)
+                if cell in solid:
+                    continue
+                owner = (assignment or {}).get((x, fy, z)) or default_part
+                out.append({"space": "model", "family": "coverage_anchor",
+                            "adds": [{"cell": cell, "part": owner, "reasonCode": "coverage_anchor"}],
+                            "description": f"在 y={fy} 失败层上方 (x={x},z={z}) 补 1 格锚点"})
+            if out:
+                return out[:MAX_COVERAGE_CANDIDATES]
     return out[:MAX_MODEL_CANDIDATES]
 
 
 # ---------- 候选验收（编译/绑定/核心/门禁/预检） ----------
 
 def _new_cell_color(model, y, x, z):
-    """新增实体格的颜色名：同层邻格 → 正下方列 → 层色 → 该层主色；都没有返回 None。"""
+    """新增实体格的颜色名：正上方被支撑格 → 同层邻格 → 正下方列 → 层色 → 主色。
+
+    第四轮：优先取「正上方被修复错误格」的颜色（支撑柱/桥接格与它要承托的格同色），
+    避免补柱取邻格异色把剩余错误格推成新的 color_fragment（M13 r003）。
+    """
     from .parts_library import voxel_color_map
     layers = model.get("layers") or []
     if not (0 <= y < len(layers)):
         return None
     layer = layers[y]
     cmap = voxel_color_map(layer.get("rows") or [], layer.get("colorRows"), layer.get("color")) or {}
+    if y + 1 < len(layers):
+        upper = layers[y + 1]
+        up_map = voxel_color_map(upper.get("rows") or [], upper.get("colorRows"),
+                                 upper.get("color")) or {}
+        if up_map.get((x, z)):
+            return up_map.get((x, z))
     for cand in ((x, z), (x, z - 1), (x, z + 1), (x - 1, z), (x + 1, z)):
         if cmap.get(cand):
             return cmap[cand]
@@ -315,18 +388,38 @@ def _raise_cancel(chain):
     raise TilerCancelled()
 
 
-def _solve(chain, model, deadline, variant=None):
+def _target_blocks_for(chain):
+    """目标块数 N（仅在目标规模开关开启时参与求解择优；失败返回 None）。"""
+    try:
+        from . import scale_detail
+        if not scale_detail.enabled():
+            return None
+        return scale_detail.target_blocks_for(chain)
+    except Exception:  # noqa: BLE001 - 目标解析失败不得影响候选求解
+        return None
+
+
+def _solve(chain, model, deadline, variant=None, budget_s=None):
     """真实调用求解器（带预算/取消），返回 (sol|None, reason)。"""
+    sol, reason, _fail = _solve_ex(chain, model, deadline, variant=variant, budget_s=budget_s)
+    return sol, reason
+
+
+def _solve_ex(chain, model, deadline, variant=None, budget_s=None):
+    """同 _solve，额外返回求解失败对象（供部分进展判断读取游离零件数）。"""
     from . import tiler
     from .validate import validate_solution
     solve_fn = getattr(chain, "solve_fn", None) or tiler.solve_with_budget
-    end = min(deadline, _now() + MAX_CANDIDATE_SOLVE_S)
+    end = min(deadline, _now() + (MAX_CANDIDATE_SOLVE_S if budget_s is None else float(budget_s)))
     if end <= _now():
-        return None, "solve_timeout"
+        return None, "solve_timeout", None
     kwargs = {"deadline": end, "validate_fn": validate_solution,
               "log": lambda s: _emit(chain, "solver", s),
               "should_stop": _should_stop(chain),
               "on_progress": lambda info: _emit(chain, "progress", "", dict(info or {}))}
+    target_blocks = _target_blocks_for(chain)
+    if target_blocks is not None:
+        kwargs["target_blocks"] = target_blocks
     if variant and solve_fn is tiler.solve_with_budget:
         kwargs.update(variant)
     layers = sorted(model.get("layers") or [], key=lambda item: item["y"])
@@ -334,15 +427,53 @@ def _solve(chain, model, deadline, variant=None):
         sol, fail = solve_fn(model, layers, **kwargs)
     except tiler.TilerCancelled:
         _raise_cancel(chain)
-        return None, "cancelled"
+        return None, "cancelled", None
     if sol is not None:
         if (sol.get("validation") or {}).get("ok"):
-            return sol, None
-        return None, "solution_unvalidated"
+            return sol, None, None
+        return None, "solution_unvalidated", None
     message = str((fail or {}).get("message") or "")
     if (fail or {}).get("budget_exhausted") or "预算" in message:
-        return None, "solve_timeout"
-    return None, "solve_failed:" + str((fail or {}).get("kind") or "unknown")
+        return None, "solve_timeout", fail
+    return None, "solve_failed:" + str((fail or {}).get("kind") or "unknown"), fail
+
+
+def _loose_bricks(failure):
+    """游离零件块数（结构交付性进展度量）：优先取 tiler 写入的 looseBrickCount。"""
+    info = (failure or {}).get("info") if isinstance(failure, dict) else None
+    if isinstance(info, dict) and isinstance(info.get("looseBrickCount"), int):
+        return info.get("looseBrickCount")
+    msg = str((failure or {}).get("message") or "")
+    m = re.search(r"共\s*(\d+)\s*块零件", msg)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def _scale_violations(chain, model, parts=None, assignment=None):
+    """候选模型的目标规模校验（体量上限/比例护栏/关键部位配额）。
+
+    返回 (violations, checked)：开关关闭、无目标或校验异常时 violations 为空、
+    checked 为 False（表示本次未做规模判定，不阻断候选验收）。
+    """
+    try:
+        from . import scale_detail
+        if not scale_detail.enabled():
+            return [], False
+        violations, _result = scale_detail.evaluate_candidate(
+            chain, model, stage="structure_candidate", parts=parts,
+            assignment=assignment)
+        if violations is None:
+            return [], False
+        return list(violations), True
+    except Exception as exc:  # noqa: BLE001 - 规模校验异常按不通过处理（fail-closed）
+        # 无法确认体量合规时不得放行候选（与 scale_detail.evaluate_candidate 的
+        # fail-closed 语义一致）：否则校验器自身故障会变成绕过体量上限的旁路。
+        return [{"kind": "scale_error",
+                 "message": f"规模校验异常，无法确认体量合规：{exc}"}], True
 
 
 def _commit_model(chain, built, note):
@@ -392,8 +523,12 @@ def try_candidates(chain, cls, failure):
     if model is None or not parts_norm:
         _record(state, cls, failure, None, None, "rejected", "no_model", 0.0)
         return None
-    if kind not in ("support", "connectivity", "disconnected", "suspension"):
+    if kind not in ("support", "connectivity", "disconnected", "suspension", "coverage"):
         _record(state, cls, failure, None, None, "rejected", "unsupported_kind", 0.0)
+        return None
+    partial_done = int(state.get("modelCommits") or 0)
+    if partial_done >= MAX_MODEL_COMMITS and kind in ("disconnected", "connectivity"):
+        _record(state, cls, failure, None, None, "rejected", "commit_budget_exhausted", 0.0)
         return None
     deadline = _candidate_deadline(chain)
     if deadline <= _now():
@@ -443,6 +578,20 @@ def try_candidates(chain, cls, failure):
             _emit(chain, "info", f"结构候选未接受（模型空间 {candidate['family']}）："
                                  f"会抹掉已通过的需求特征（{detail}）")
             continue
+        # 目标规模护栏：结构补丁只应补支撑/连接，不得把体量撑出目标规模上限
+        # （需求 §三.1/§三.3：块数是设计目标，不能靠放大体量凑块数）。
+        # 画稿路径（workflow_ops.apply_ops_candidate）已有同类校验，此处补齐，
+        # 否则「结构候选救回」会成为绕过体量上限的旁路。
+        scale_violations, scale_checked = _scale_violations(
+            chain, built["model"], parts=built["parts"], assignment=built["assignment"])
+        if scale_violations:
+            detail = "、".join(str(v.get("message") or v.get("kind") or "") for v in scale_violations[:3])
+            reason = f"scale_violated:{detail}"[:200]
+            _record(state, cls, failure, "model", candidate["family"], "rejected", reason,
+                    _now() - started)
+            _emit(chain, "info", f"结构候选未接受（模型空间 {candidate['family']}）："
+                                 f"超出目标规模体量上限（{detail}）")
+            continue
         if cls == "class1":
             _commit_model(chain, built, "结构候选（模型空间，class1 预检已重跑）")
             if after_shape is not None:
@@ -453,7 +602,9 @@ def try_candidates(chain, cls, failure):
                                  f"编译/绑定/核心/门禁未退化，class1 预检已重跑通过")
             return {"accepted": True, "model_changed": True}
         # class2：模型空间候选也必须真实求解并通过统一校验才算救回
-        sol, reason = _solve(chain, built["model"], deadline)
+        budget_s = 12.0 if candidate.get("family") == "coverage_anchor" else None
+        sol, reason, sub_fail = _solve_ex(chain, built["model"], deadline,
+                                           budget_s=budget_s)
         if sol is not None:
             _commit_model(chain, built, "结构候选（模型空间 + 真实求解，统一校验通过）")
             if after_shape is not None:
@@ -462,6 +613,29 @@ def try_candidates(chain, cls, failure):
                     _now() - started)
             _emit(chain, "info", f"结构候选救回（模型空间 {candidate['family']}）：真实求解通过统一校验")
             return {"accepted": True, "sol": sol, "model_changed": True}
+        # 部分进展提交：桥接后游离零件数严格下降（或失败类型已推进到下一类），
+        # 先把补丁写回模型/版本，主循环随后重新预检+求解，再基于新失败继续生成候选。
+        # 这是 M14 高保真（55→23→14→0 块游离）等大模型断连可救回的关键；必须有次数上限。
+        progress_reason = None
+        if int(state.get("modelCommits") or 0) < MAX_MODEL_COMMITS:
+            old_loose = _loose_bricks(failure)
+            new_loose = _loose_bricks(sub_fail)
+            new_kind = (sub_fail or {}).get("kind")
+            if kind in ("disconnected", "connectivity") and new_kind in ("disconnected", "connectivity"):
+                if old_loose is not None and new_loose is not None and new_loose < old_loose:
+                    progress_reason = f"partial_loose:{old_loose}->{new_loose}"
+            elif kind in ("disconnected", "connectivity") and new_kind in ("support", "coverage", "suspension"):
+                progress_reason = f"kind_advanced:{new_kind}"
+        if progress_reason:
+            _commit_model(chain, built, f"结构候选（模型空间部分进展：{progress_reason}）")
+            if after_shape is not None:
+                chain.shape_quality = after_shape
+            state["modelCommits"] = int(state.get("modelCommits") or 0) + 1
+            _record(state, cls, failure, "model", candidate["family"], "accepted",
+                    progress_reason, _now() - started)
+            _emit(chain, "info", f"结构候选部分进展（模型空间 {candidate['family']}）："
+                                 f"{progress_reason}，已提交并回主循环重求解")
+            return {"accepted": True, "model_changed": True}
         _record(state, cls, failure, "model", candidate["family"], "rejected", reason,
                 _now() - started)
         _emit(chain, "info", f"结构候选未接受（模型空间 {candidate['family']}）：{reason}")

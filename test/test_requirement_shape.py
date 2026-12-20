@@ -372,5 +372,109 @@ class PairSampleTest(unittest.TestCase):
         self.assertEqual(rs.retention_violations(before, after), [])
 
 
+class TestRound4GeometryMetrics(unittest.TestCase):
+    """第四轮几何度量修正：中心词匹配、收尖与比例分离、可吊挂锚点。"""
+
+    def test_head_noun_matching_excludes_modifier_parts(self):
+        """「前桅白帆」「塔腿外张桁架带」是修饰语命中，不得算进独立桅杆/塔腿。"""
+        from legogod.requirement_predicates import match_parts
+        masts = [
+            {"id": "fore_mast", "name": "前桅杆", "role": "solid"},
+            {"id": "main_mast", "name": "主桅杆", "role": "solid"},
+            {"id": "mizzen_mast", "name": "后桅杆", "role": "solid"},
+            {"id": "fore_sail", "name": "前桅白帆", "role": "solid"},
+            {"id": "main_sail", "name": "主桅白帆", "role": "solid"},
+            {"id": "mizzen_sail", "name": "后桅白帆", "role": "solid"},
+        ]
+        hits = match_parts(masts, ["桅杆", "桅", "mast"])
+        self.assertEqual(sorted(p["id"] for p in hits),
+                         ["fore_mast", "main_mast", "mizzen_mast"])
+        legs = [
+            {"id": "leg_nw", "name": "西北外张塔腿"},
+            {"id": "leg_ne", "name": "东北外张塔腿"},
+            {"id": "leg_sw", "name": "西南外张塔腿"},
+            {"id": "leg_se", "name": "东南外张塔腿"},
+            {"id": "splay_truss", "name": "塔腿外张桁架带"},
+        ]
+        hits = match_parts(legs, ["塔腿", "腿", "leg"])
+        self.assertEqual(sorted(p["id"] for p in hits),
+                         ["leg_ne", "leg_nw", "leg_se", "leg_sw"])
+
+    def test_taper_measures_end_shrink_not_global_elongation(self):
+        """M12 船体 15×9（长宽比 1.67<1.8）两端 4/36 收尖：收尖应通过；等宽方头应失败。"""
+        hull = set()
+        for x, width in enumerate([1, 2, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 2, 1]):
+            if x >= 15:
+                break
+            half = width // 2
+            for y in range(4):
+                for z in range(5 - half, 5 + half + 1):
+                    hull.add((x, y, z))
+        ok, msg = rs.taper_status(hull, min_length=8, min_elongation=1.8,
+                                  max_end_ratio=0.75)
+        self.assertTrue(ok, msg)
+        straight = {(x, y, z) for x in range(16) for y in range(4)
+                    for z in range(3, 8)}
+        ok2, msg2 = rs.taper_status(straight, min_length=8, min_elongation=1.8,
+                                    max_end_ratio=0.75)
+        self.assertFalse(ok2, "等宽方头不应通过收尖检查")
+        self.assertIn("两端未收分", msg2)
+
+    def test_hang_anchor_is_not_reported_as_unsupported(self):
+        """正下方为空但正上方有实体的格可按跨层吊挂锚点铺砖（与求解器 hang_ok 同口径）。"""
+        from legogod.support_reasons import find_unsupported_coded, REASON_BRICK
+        typed0 = {(0, 0): "#"}
+        # x=2 与受支撑的 x=0 之间隔一个空格：没有任何实心砖能同时覆盖 x=0 与 x=2
+        typed1 = {(0, 0): "#", (2, 0): "#"}
+        typed2 = {(2, 0): "#"}
+        bad = find_unsupported_coded(typed1, {c: "#" for c in typed0}, None,
+                                     above=set(typed2))
+        codes = {getattr(x, "code", None) for x in bad}
+        self.assertNotIn(REASON_BRICK, codes, bad)
+        self.assertEqual(bad, [])
+        bad2 = find_unsupported_coded(typed1, {c: "#" for c in typed0}, None,
+                                      above=set())
+        self.assertTrue(bad2)
+        self.assertEqual([(x[0], x[1]) for x in bad2], [(2, 0)])
+        self.assertIn(getattr(bad2[0], "code", None), (REASON_BRICK, "ground_reachability"))
+
+    def test_radial_spokes_must_reach_rim(self):
+        """M18 快速稿辐条只在轮毂附近（半径 1.6–2.1 对轮缘 4.7）必须报几何义务失败。"""
+        import math
+        from legogod.requirement_compile import compile_obligations
+        from legogod.requirement_shape import check_obligations
+        desc = "一座游乐摩天轮：圆形轮缘、中心轮轴和辐条、八个吊舱、两侧 A 形支架、底座，目标约 280 块积木"
+        ob = [o for o in compile_obligations(desc) if o["kind"] == "radial_spokes"]
+        self.assertEqual(len(ob), 1, "含「辐条」的需求应编译出径向辐射义务")
+        cx, cy, r = 8, 8, 5
+        rim, long_spokes, short_spokes = set(), set(), set()
+        for x in range(0, 17):
+            for y in range(0, 17):
+                if abs(math.hypot(x - cx, y - cy) - r) <= 0.55:
+                    rim.add((x, y, 2))
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            for s in range(1, 6):
+                c = (cx + dx * s, cy + dy * s, 2)
+                if c not in rim:
+                    long_spokes.add(c)
+            for s in range(1, 3):
+                c = (cx + dx * s, cy + dy * s, 2)
+                if c not in rim:
+                    short_spokes.add(c)
+
+        def parts_with(spokes):
+            return [{"id": "rim", "name": "圆形轮缘", "role": "solid", "cells": rim},
+                    {"id": "spokes", "name": "辐条", "role": "solid", "cells": spokes},
+                    {"id": "hub", "name": "中心轮轴", "role": "solid", "cells": {(cx, cy, 2)}}]
+
+        good = check_obligations({}, {}, parts_with(long_spokes), ob)
+        self.assertTrue(good["ok"], good["results"])
+        bad = check_obligations({}, {}, parts_with(short_spokes), ob)
+        self.assertFalse(bad["ok"], "辐条缩在轮毂附近应失败")
+        msg = " ".join(bad["results"][0]["errors"])
+        self.assertIn("辐条辐射方向", msg)
+        self.assertIn("未真实伸到轮缘", msg)
+
+
 if __name__ == "__main__":
     unittest.main()

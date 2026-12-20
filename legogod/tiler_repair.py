@@ -65,7 +65,7 @@ def main_color_of(layers):
 
 def _try_repair_group(group_bricks, parts, adj, layers, layer_by_y, interior,
                       main_color, inventory, seed, step_i, deadline, should_stop,
-                      solve_layer_fn):
+                      solve_layer_fn, min_hang_studs=1):
     """针对单个游离组件交界处构建闭合局部窗口并尝试跨缝重铺；返回 (new_parts, new_adj, new_inv) 或 None。"""
     g_cells_by_y = {}
     for pi in group_bricks:
@@ -145,6 +145,8 @@ def _try_repair_group(group_bricks, parts, adj, layers, layer_by_y, interior,
         placed = None
         for axis in (("x", "z") if (y + step_i) % 2 == 1 else ("z", "x")):
             inv_try = dict(inv_work)
+            extra_kw = ({"min_hang_studs": min_hang_studs}
+                        if (min_hang_studs and solve_layer_fn is solve_layer) else {})
             placed = solve_layer_fn(
                 typed, below, inv_try, random.Random(seed * 977 + step_i * 31 + y),
                 target_color=L.get("color") or None, allow_fallback=not bool(cell_color),
@@ -152,6 +154,7 @@ def _try_repair_group(group_bricks, parts, adj, layers, layer_by_y, interior,
                 cell_color=cell_color, merge_first=True, border_first=True,
                 deadline=deadline, should_stop=should_stop, hang_ok=hang_ok,
                 primary_axis=axis, default_color=main_color,
+                **extra_kw,
             )
             if placed is not None:
                 inv_work = inv_try
@@ -201,7 +204,8 @@ def _try_repair_group(group_bricks, parts, adj, layers, layer_by_y, interior,
 
 
 def local_repair(parts, adj, house, layers, inventory, seed, max_steps=6,
-                 deadline=None, should_stop=None, solve_layer_fn=None):
+                 deadline=None, should_stop=None, solve_layer_fn=None,
+                 min_hang_studs=1):
     """多步严格单调局部图修复：每步要求 (连通分量数, 游离体素数) 字典序严格下降才提交。"""
     solve_fn = solve_layer_fn or solve_layer
     interior = interior_cells(house)
@@ -236,6 +240,7 @@ def local_repair(parts, adj, house, layers, inventory, seed, max_steps=6,
             cand = _try_repair_group(
                 grp, parts, adj, layers, layer_by_y, interior, main_color,
                 inventory, seed, step_i, deadline, should_stop, solve_fn,
+                min_hang_studs=min_hang_studs,
             )
             if cand is None:
                 continue

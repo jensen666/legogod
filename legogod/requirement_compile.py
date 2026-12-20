@@ -189,6 +189,15 @@ def compile_obligations(desc, plan=None, parts=None):
                 {"count": n, "base_aware": False, "sides": True, "perimeter": True},
                 True, m.group(0), f"{n} 个吊舱沿轮缘均匀分布（覆盖全部角向区段）并各自连接轮缘")
 
+    # 1b) 径向辐条：不能只在轮毂附近做短柱/方块，必须从中心真实伸到轮缘。
+    if re.search(r"辐条|轮辐|spoke", text, re.I):
+        add("radial_spokes", "辐条从轮毂辐射到轮缘", ["辐条", "轮辐", "spoke"],
+            {"min_count": 4, "min_reach_ratio": 0.5,
+             "ring_hints": ["轮缘", "轮圈", "圆环", "环", "rim", "ring"]},
+            True, "辐条",
+            "辐条必须从中心轮毂真实伸到轮缘：至少在 4 个相隔 45° 的方向上，辐条格的"
+            "半径 ≥ 0.5×轮缘半径（只在轮毂附近做短柱或整块轮盘不算；保留辐条间镂空）")
+
     # 2) 门洞/拱洞（无计数词）
     if re.search(r"门洞|城门|拱门|大门|门", text) and "门洞贯通" not in "".join(
             o["label"] for o in out):
@@ -480,4 +489,3 @@ def retention_violations(before_result, after_result):
         if prev and prev.get("ok") and not item.get("ok"):
             out.append(item)
     return out
-

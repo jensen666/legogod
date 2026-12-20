@@ -202,6 +202,21 @@ class CompileRulesTest(unittest.TestCase):
         self.assertTrue(any("偶数" in e for e in errs), errs)
         self.assertIsNone(res)
 
+    def test_required_part_mostly_overwritten_by_other_part_rejected(self):
+        """异部位大面积覆盖吞没（M18 cabin_1 实测 32/34 被吞）必须在编译期拒收并点名肇事算子。"""
+        errs, res = _compile([
+            {"op": "box", "x": 0, "y": 0, "z": 0, "w": 4, "d": 1, "h": 1, "part": "hull"},
+            {"op": "box", "x": 1, "y": 0, "z": 0, "w": 3, "d": 1, "h": 1, "part": "mast"},
+        ], required_ids=["hull", "mast"])
+        self.assertIsNone(res)
+        self.assertTrue(any("hull" in e and "被其他部位算子覆盖" in e for e in errs), errs)
+        # hollow 挖空不算异部位吞没：合法中空墙仍可编译
+        errs2, res2 = _compile([
+            {"op": "box", "x": 0, "y": 0, "z": 0, "w": 4, "d": 4, "h": 2, "part": "hull"},
+            {"op": "hollow", "x": 1, "y": 0, "z": 1, "w": 2, "d": 2, "h": 2},
+        ], required_ids=["hull"])
+        self.assertEqual(errs2, [])
+
 
 if __name__ == "__main__":
     unittest.main()

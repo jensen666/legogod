@@ -13,6 +13,11 @@ from .experiment_env import (  # noqa: F401 - 兼容既有导入面
     ROUTE_HEADER, VALID_ROUTES, default_route, experiment_enabled, resolve_route,
 )
 
+import os
+
+# 无条件记录逐次调用/用量/费用的开关（默认关；验收取证时打开）。
+ENV_RECORD_USAGE = "LEGOGOD_RECORD_USAGE"
+
 
 def _as_int(value):
     try:
@@ -104,11 +109,27 @@ def _route_meta(chain):
     return dict(meta) if isinstance(meta, dict) else None
 
 
+def usage_record_enabled():
+    """是否无条件把逐次调用/用量/费用写进 run 记录（默认关）。
+
+    需求 §4.4 要求逐题证据里有「各阶段请求记录与响应状态」「服务端返回的用量和费用」，
+    且「费用未知不按零计算」。默认生产路径不落盘这些字段（保持既有运行记录不变），
+    验收跑批时用 LEGOGOD_RECORD_USAGE=1 打开即可拿到费用证据。
+    """
+    raw = (os.environ.get(ENV_RECORD_USAGE) or "").strip().lower()
+    return raw in ("1", "on", "true", "yes")
+
+
 def observability_fields(chain):
-    """run 记录附加字段；实验入口未开启且非候选路线时返回空（生产记录不变）。"""
+    """run 记录附加字段；实验入口未开启且非候选路线时返回空（生产记录不变）。
+
+    LEGOGOD_RECORD_USAGE=1 时，即使不是实验入口也落盘逐次调用/用量/费用
+    （验收取证用；费用缺失仍记未知，不按 0 计）。
+    """
     route = getattr(chain, "shape_route", DEFAULT_ROUTE) or DEFAULT_ROUTE
     meta = _route_meta(chain)
-    if not experiment_enabled() and route == DEFAULT_ROUTE and not meta:
+    record_usage = usage_record_enabled()
+    if not experiment_enabled() and route == DEFAULT_ROUTE and not meta and not record_usage:
         return {}
     calls = llm.usage_snapshot()
     if route == DEFAULT_ROUTE and meta is None:

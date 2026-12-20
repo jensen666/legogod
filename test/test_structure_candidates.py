@@ -253,15 +253,38 @@ class ModelCandidatePipelineTest(unittest.TestCase):
         base2 = {"bindingErrors": [], "gateErrors": ["伪部位"], "precheck": {"error_cells": []}}
         self.assertEqual(sc._regressions(base2, built), ["binding_regressed"])
 
-    def test_color_fragment_does_not_generate_geometry_candidate(self):
-        """候选按原因码分流：颜色碎片不生成几何补丁候选（需要换色，交给模型修订）。"""
+    def test_color_fragment_gets_grounding_support_candidate(self):
+        """颜色碎片（下方空列导致无法同色跨接）同样可由接地支撑柱修复（第四轮）。"""
         model, parts, assign, _frozen = _state([["#......"], ["###...."]])
-        # 手工构造颜色碎片失败（模型本身没有 colorRows，用原因码分流接口验证）
         failure = {"kind": "support", "cells": [(2, 1, 0)],
                    "window_cells": [(2, 1, 0)],
                    "info": {"supportReasons": {
                        REASON_COLOR: {"count": 1, "cells": [[2, 1, 0]]}}}}
-        self.assertEqual(sc.generate_model_candidates(model, failure, parts, assign, "body"), [])
+        cands = sc.generate_model_candidates(model, failure, parts, assign, "body")
+        self.assertEqual([c["family"] for c in cands], ["support_column"])
+        self.assertIn((2, 0, 0), [item["cell"] for item in cands[0]["adds"]])
+
+    def test_suspension_ground_candidate_below_lock(self):
+        """悬吊锁扣格下方为空时优先补接地支撑柱（M12/M20 实测方向），而非无效加宽上方。"""
+        model, parts, assign, frozen = _state([["#.#"], ["###"]])
+        failure = {"kind": "suspension", "cells": [], "window_cells": [[1, 1, 0]],
+                   "info": {"lockCells": [[1, 1, 0]], "subassemblyCells": []}}
+        cands = sc.generate_model_candidates(model, failure, parts, assign, "body")
+        self.assertTrue(cands)
+        self.assertEqual(cands[0]["family"], "ground_hanging")
+        self.assertIn((1, 0, 0), [item["cell"] for item in cands[0]["adds"]])
+
+    def test_coverage_failure_generates_anchor_candidates(self):
+        """覆盖失败可在失败层上方逐格尝试锚点候选（M06 类问题），而不是直接放弃。"""
+        model, parts, assign, frozen = _state([["###"], ["###"], ["..."]])
+        failure = {"kind": "coverage", "layer": 1, "cells": [], "window_cells": []}
+        cands = sc.generate_model_candidates(model, failure, parts, assign, "body")
+        self.assertTrue(cands)
+        self.assertTrue(all(c["family"] == "coverage_anchor" for c in cands))
+        # 上层已有实体的位置不再重复新增
+        adds = [item["cell"] for c in cands for item in c["adds"]]
+        self.assertTrue(adds)
+        self.assertTrue(all(len(c["adds"]) == 1 for c in cands))
 
 
 class TryCandidatesContractTest(unittest.TestCase):
@@ -419,6 +442,55 @@ class TryCandidatesContractTest(unittest.TestCase):
         self.assertIsNone(wph.try_structural_candidates(chain, "class2",
                                                         {"kind": "inventory", "cells": []}))
         self.assertEqual(chain.structural_candidates["results"][0]["reason"], "unsupported_kind")
+
+    def test_class2_partial_progress_commits_and_retries(self):
+        """断连候选让游离零件数严格下降时先提交模型并回主循环，不因一次未解出就丢弃。"""
+        model, parts, assign, frozen = _state([["###"], ["#.."], ["..."]])
+        chain = _Chain(model, parts, assign, frozen_cells=frozen)
+        calls = {"n": 0}
+
+        def fake_solve(m, layers, **kw):
+            calls["n"] += 1
+            return None, {"kind": "disconnected", "message": "还有 4 块零件没连到主体",
+                          "info": {"looseBrickCount": 4}}
+
+        chain.solve_fn = fake_solve
+        failure = {"kind": "disconnected", "message": "还有 6 块零件没连到主体",
+                   "cells": [], "window_cells": [[2, 0, 0]],
+                   "info": {"looseBrickCount": 6,
+                            "components": [{"id": "main"}, {"id": "loose1"}],
+                            "interfaceCells": [], "connectableCells": [[2, 1, 0]]}}
+        out = wph.try_structural_candidates(chain, "class2", failure)
+        self.assertEqual(out, {"accepted": True, "model_changed": True})
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(chain.revision, 1)
+        self.assertIn((2, 1, 0), solid_cells_of_model(chain.model))
+        self.assertEqual(chain.structural_candidates["modelCommits"], 1)
+        self.assertIn("partial_loose", chain.structural_candidates["results"][0]["reason"])
+
+    def test_class2_coverage_failure_searches_anchor_candidates(self):
+        """覆盖失败逐个尝试上层锚点候选；任一候选真实求解+统一校验通过即交付。"""
+        model, parts, assign, frozen = _state([["###"], ["###"], ["..."]])
+        chain = _Chain(model, parts, assign, frozen_cells=frozen)
+        calls = {"n": 0, "tried": []}
+
+        def fake_solve(m, layers, **kw):
+            calls["n"] += 1
+            calls["tried"].append(len(solid_cells_of_model(m)))
+            if len(solid_cells_of_model(m)) == 7:
+                return {"steps": [], "validation": {"ok": True}}, None
+            return None, {"kind": "coverage", "message": "y=2 层无法铺满",
+                          "layer": 2, "cells": []}
+
+        chain.solve_fn = fake_solve
+        failure = {"kind": "coverage", "message": "y=1 层无法铺满", "layer": 1,
+                   "cells": [], "window_cells": []}
+        out = wph.try_structural_candidates(chain, "class2", failure)
+        self.assertTrue(out and out.get("accepted") and out.get("sol"), out)
+        self.assertGreaterEqual(calls["n"], 1)
+        self.assertTrue(any(c["family"] == "coverage_anchor"
+                            for c in chain.structural_candidates["results"]))
+        self.assertGreaterEqual(chain.revision, 1)
 
 
 # ============================================================

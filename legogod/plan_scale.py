@@ -245,7 +245,9 @@ def _scale_observations(plan_args, desc):
 # ---------------- 规模指标（记录/断言侧） ----------------
 
 _METRIC_KEYS = ("targetBlocks", "estimatedVoxels", "estimatedParts", "actualVoxels",
-                "actualParts", "bricks", "targetBlocksRatio", "voxelsPerPiece", "partRatio")
+                "actualParts", "bricks", "targetBlocksRatio", "voxelsPerPiece", "partRatio",
+                "targetBlocksBand", "targetBlocksStatus", "unitRatio", "unitParts",
+                "solidFillRatio")
 
 
 def _empty_metrics():
@@ -269,7 +271,7 @@ def _model_voxels(model):
     return n or None
 
 
-def metrics(plan_args, model, pieces=None, desc=None):
+def metrics(plan_args, model, pieces=None, desc=None, usage=None):
     """规划/求解后的规模指标；缺项为 None，绝不抛异常。
 
     冻结字段：
@@ -284,21 +286,53 @@ def metrics(plan_args, model, pieces=None, desc=None):
       targetBlocksRatio  actualParts / targetBlocks（12.3 需求达标档：≥0.5）
       voxelsPerPiece     actualVoxels / pieces（基线口径实际体素/零件比）
       partRatio          actualParts / estimatedParts（预估准确度）
+      targetBlocksBand   是否落在目标块数双边区间 [0.70N, 1.30N]（None = 无目标）
+      targetBlocksStatus 区间状态 under|hit|over|none
+      unitRatio          1×1 零件占全部零件的比例（需求 §三.5 要求记录）
+      solidFillRatio     实体占网格容量的比例（造型是否接近实心盒子的参考量）
     """
     try:
-        return _metrics(plan_args, model, pieces, desc)
+        return _metrics(plan_args, model, pieces, desc, usage)
     except Exception:  # noqa: BLE001 - 契约要求绝不抛异常
         return _empty_metrics()
 
 
-def _metrics(plan_args, model, pieces, desc=None):
+def _metrics(plan_args, model, pieces, desc=None, usage=None):
     target, est_vox, est_parts = _plan_numbers(plan_args)
-    if target is None:
-        target = parse_target_blocks(desc)
+    # 需求原文的目标块数是唯一权威（需求 §三.1「目标以用户原文为准，不能用模型下调后
+    # 的数字计算达标率」「未指定块数时保持原有自动规划，不擅自加入目标」）：
+    #   * 给出了需求原文 → 目标只认原文；原文解析不到就是「没有目标」，
+    #     **不回落到规划自报的 targetBlocks**（否则模型自报数字会变成达标基准，
+    #     也可能凭空给无目标任务加上规模约束）；
+    #   * 完全没有需求原文（离线工具调用）→ 沿用规划自报值，保持既有工具口径。
+    if desc is not None:
+        desc_target = parse_target_blocks(desc)
+        target = desc_target if (desc_target is not None and desc_target > 0) else None
     actual_vox = _model_voxels(model)
     pieces_n = _as_int(pieces)
     if pieces_n is not None and pieces_n <= 0:
         pieces_n = None
+    band = {"status": "none", "inBand": None, "ratio": None}
+    if target and pieces_n:
+        from . import scale_plan
+        band = scale_plan.band_status(pieces_n, target)
+    units = 0
+    unit_ratio = None
+    if isinstance(usage, dict):
+        for pid, cnt in usage.items():
+            n = _as_int(cnt) or 0
+            if str(pid).upper().startswith("B1X1"):
+                units += n
+        if pieces_n:
+            unit_ratio = round(units / float(pieces_n), 4)
+    fill = None
+    if isinstance(model, dict) and actual_vox:
+        g = model.get("grid") or {}
+        gw = _as_int(g.get("w"))
+        gd = _as_int(g.get("d"))
+        layers = len(model.get("layers") or [])
+        if gw and gd and layers:
+            fill = round(actual_vox / float(gw * gd * layers), 4)
     return {
         "targetBlocks": target,
         "estimatedVoxels": est_vox,
@@ -310,4 +344,9 @@ def _metrics(plan_args, model, pieces, desc=None):
         "voxelsPerPiece": (actual_vox / pieces_n)
         if (actual_vox is not None and pieces_n) else None,
         "partRatio": (pieces_n / est_parts) if (pieces_n is not None and est_parts) else None,
+        "targetBlocksBand": band.get("inBand"),
+        "targetBlocksStatus": band.get("status"),
+        "unitRatio": unit_ratio,
+        "unitParts": units or None,
+        "solidFillRatio": fill,
     }

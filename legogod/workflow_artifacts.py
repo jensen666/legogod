@@ -141,15 +141,57 @@ def finalize_review_trust(chain):
         chain.review_flag = None
 
 
+def delivered_review_link(chain, rev_id=None):
+    """交付版本与被评审版本是否同一稿（需求 §4.5 M12：确保实际交付版本与检查版本一致）。
+
+    评审侧记录的哈希取自**内存模型**（model_hash(chain.model)），而落盘产物用的是
+    **版本域**哈希（额外带 schemaVersion/revision/runId/revisionNote/ops），两者本就
+    不可直接比较。这里把落盘模型还原成内存模型口径再比一次，得出可核验的结论：
+
+      {"matched": True/False/None, "deliveredHash":…, "reviewedHash":…,
+       "reason": "一致" / "交付版本与被评审版本不同" / "没有有效评审证据"}
+    """
+    try:
+        state = getattr(chain, "review_state", None)
+        available = isinstance(state, dict) and bool(state.get("ok"))
+        reviewed = (state.get("modelHash") or getattr(chain, "reviewed_model_hash", None)
+                    if available else None)
+        model = getattr(chain, "model", None)
+        if not isinstance(model, dict):
+            return {"matched": None, "deliveredHash": None, "reviewedHash": reviewed,
+                    "reason": "没有模型内容，无法核对"}
+        delivered = model_hash(model)
+        if not reviewed:
+            return {"matched": None, "deliveredHash": delivered, "reviewedHash": None,
+                    "reason": "没有有效评审证据，无法核对"}
+        matched = delivered == reviewed
+        return {
+            "matched": matched,
+            "deliveredHash": delivered,
+            "reviewedHash": reviewed,
+            "revision": rev_id or f"r{int(getattr(chain, 'revision', 0) or 0):03d}",
+            "reason": "交付版本与被评审版本一致" if matched
+            else "交付版本与被评审版本不同（视觉回滚后另发版本号，内容需人工复核）",
+        }
+    except Exception as exc:  # noqa: BLE001 - 核对失败不得阻断交付
+        return {"matched": None, "deliveredHash": None, "reviewedHash": None,
+                "reason": f"版本关联核对异常：{type(exc).__name__}: {exc}"[:200]}
+
+
 _SCALE_KEYS = ("targetBlocks", "estimatedVoxels", "estimatedParts", "actualVoxels",
-               "actualParts", "bricks", "targetBlocksRatio", "voxelsPerPiece", "partRatio")
+               "actualParts", "bricks", "targetBlocksRatio", "voxelsPerPiece", "partRatio",
+               "targetBlocksBand", "targetBlocksStatus", "unitRatio", "unitParts",
+               "solidFillRatio")
 
 
-def scale_metrics(chain, pieces=None):
+def scale_metrics(chain, pieces=None, usage=None):
     """C.1 规模指标（plan_scale.metrics 接线）；返回 (字段, 原因)。
 
     2026-11-03 复核修正：C 策略回退后规划不强制 targetBlocks，指标从需求原文补出目标块数，
     并用同一 actualParts 重算 targetBlocksRatio，保证 run/job/页面/E2E 同源。
+    2026-12-17：补记目标块数双边区间命中、1×1 零件占比与实体填充率（需求 §三.5）。
+    2026-12-18：补记降级说明（目标不可达时的限制与实际交付块数，需求 §三.1）、
+    铺法证据（单块面积分布与择优依据，需求 §三.5）。
     """
     plan = getattr(chain, "plan", None)
     if plan is None:
@@ -161,7 +203,7 @@ def scale_metrics(chain, pieces=None):
         return None, "plan_scale 模块未就绪，未计算规模指标"
     desc = getattr(chain, "desc", "") or ""
     try:
-        data = plan_scale.metrics(plan, model, pieces=pieces, desc=desc)
+        data = plan_scale.metrics(plan, model, pieces=pieces, desc=desc, usage=usage)
     except Exception as exc:  # noqa: BLE001 - 记录不得影响任务结果
         return None, f"规模指标计算异常：{type(exc).__name__}: {exc}"[:200]
     if not isinstance(data, dict):
@@ -171,16 +213,60 @@ def scale_metrics(chain, pieces=None):
     pieces_n = out["actualParts"] if out["actualParts"] is not None else out["bricks"]
     if out["targetBlocksRatio"] is None and out["targetBlocks"] and pieces_n is not None:
         out["targetBlocksRatio"] = pieces_n / out["targetBlocks"]
+    # 目标来源：需求原文优先（需求 §三.1）
+    try:
+        out["targetSource"] = ("需求原文" if plan_scale.parse_target_blocks(desc)
+                               else "规划自报")
+    except Exception:  # noqa: BLE001
+        out["targetSource"] = None
+    # 降级说明：目标不可达时说明限制与实际交付块数（需求 §三.1）
+    try:
+        from . import scale_detail
+        out["degradationNote"] = scale_detail.degradation_note(chain, pieces_n,
+                                                              out.get("targetBlocks"))
+    except Exception:  # noqa: BLE001
+        out["degradationNote"] = None
+    # 目标规模校验留证：每次校验的阶段/结论/体素数（需求 §4.2「每题保存…断言」与
+    # §4.5「义务检查必须留证」）。此前 chain.scale_checks 只在内存里，运行记录里查不到，
+    # 导致「规模检查是否真的跑过」无法从产物复核。
+    try:
+        checks = getattr(chain, "scale_checks", None)
+        out["scaleChecks"] = [dict(c) for c in checks] if isinstance(checks, list) else []
+    except Exception:  # noqa: BLE001
+        out["scaleChecks"] = []
+    # 铺法证据：单块面积分布（需求 §三.5「记录 1×1 零件占比…与实际块数」）
+    try:
+        if isinstance(usage, dict) and usage:
+            out["brickAreaHistogram"] = plan_scale.brick_area_histogram(usage)
+    except Exception:  # noqa: BLE001
+        out["brickAreaHistogram"] = None
+    # 择优依据：目标块数定向铺法的记录
+    try:
+        sel = getattr(chain, "target_selection", None)
+        if isinstance(sel, dict):
+            out["targetSelection"] = sel
+        unit_check = getattr(chain, "unit_ratio_check", None)
+        if isinstance(unit_check, dict):
+            out["unitRatioCheck"] = unit_check
+    except Exception:  # noqa: BLE001
+        pass
     return out, None
 
 
-def record_trust_fields(chain, pieces=None):
+def record_trust_fields(chain, pieces=None, usage=None):
     """A.2/A.3 记录可信度字段（run 记录与 job result 共用；缺数据 null + 原因，不猜测）。"""
     replay, replay_reason = fb.final_gate_replay(chain)
     ranking, ranking_reason = fb.draft_ranking(chain)
-    metrics, metrics_reason = scale_metrics(chain, pieces)
+    metrics, metrics_reason = scale_metrics(chain, pieces, usage)
     reviewed, final, stale, missing = review_trust(chain)
     quota, quota_mode = fb.quota_fields(chain)
+    # 规模校验留证（需求 §4.2/§4.5）：每次目标规模校验的阶段与结论。
+    # 放在顶层，scaleMetrics 缺失（如无规划）时也能复核「规模检查是否跑过」。
+    try:
+        checks = getattr(chain, "scale_checks", None)
+        scale_checks = [dict(c) for c in checks] if isinstance(checks, list) else []
+    except Exception:  # noqa: BLE001
+        scale_checks = []
     return {
         "finalGateReplay": replay, "finalGateReplayReason": replay_reason,
         "reviewedModelHash": reviewed, "finalModelHash": final,
@@ -191,6 +277,12 @@ def record_trust_fields(chain, pieces=None):
         "gateDegradedBaseline": fb.gate_degraded_baseline(chain),
         "quotaMode": quota_mode, "quota": quota,
         "scaleMetrics": metrics, "scaleMetricsReason": metrics_reason,
+        "scaleChecks": scale_checks,
+        # 第四轮主体空间规划留证：subject（mainParts/attachments/shape/proportion）与
+        # 规划体量/建议网格；关闭目标规模或旧记录为 None。
+        "scalePlan": (dict(getattr(chain, "scale_plan_summary", None))
+                      if isinstance(getattr(chain, "scale_plan_summary", None), dict) else None),
+        "deliveredReviewLink": delivered_review_link(chain),
         "chainOrder": str(getattr(chain, "chain_order", "default") or "default"),
         "structuralCandidates": fb.structural_candidate_record(chain)}
 
@@ -205,6 +297,8 @@ def make_artifacts(chain, sol, artifacts_dir, viz_dir, subprocess_mod, failure_c
     )
     record = {**sol, "schemaVersion": SCHEMA_VERSION, "modelHash": mh, "runId": chain.run_id,
               "revision": rev_id, "validation": (sol.get("validation") or {})}
+    # 交付版本与被评审版本的一致性（需求 §4.5 M12）：随方案一起落盘，便于事后核对。
+    record["deliveredReviewLink"] = delivered_review_link(chain, rev_id)
     os.makedirs(artifacts_dir, exist_ok=True)
     solution_path = os.path.join(artifacts_dir, f"solution_{slug}_{rev_id}_{chain.run_id}.json")
     with open(solution_path, "w", encoding="utf-8") as f:
@@ -272,7 +366,7 @@ def success_result(chain, out, elapsed_s):
     sol, arts = out["sol"], out["artifacts"]
     validation = sol.get("validation") or {}
     finalize_review_trust(chain)
-    fields = record_trust_fields(chain, len(sol["steps"]))
+    fields = record_trust_fields(chain, len(sol["steps"]), sol.get("usage"))
     return {
         "ok": True, "error": None,
         "name": chain.model["name"], "slug": chain.model["slug"],
@@ -510,7 +604,7 @@ def build_run_record(chain, result, desc, mode, deadline_s, artifacts_dir, subpr
     shape_block = _shape_improve_record(chain)
     if shape_block is not None:
         record["shapeImprove"] = shape_block
-    record.update(record_trust_fields(chain, result.get("pieces")))
+    record.update(record_trust_fields(chain, result.get("pieces"), result.get("usage")))
     # 实验观测（仅实验入口/候选路线写入；默认生产运行记录不变）：路线、用量/费用、
     # 逐次调用与采样参数、路线专属服务请求（图像/Mesh）。
     record.update(obs.observability_fields(chain))

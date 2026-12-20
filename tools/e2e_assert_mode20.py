@@ -15,8 +15,15 @@
   3. 模式事实（mode_facts，硬失败）：
        - fast：review 为空、reviewFlag 为空、counts.revise_visual == 0、无自动快速保底
          （outcome 不是 fast_fallback，且 attempts_detail 中无 fast 兜底尝试）；
-       - fidelity：有真实评审结果，或如实标注评审不可用；自动快速保底尝试数 <= 1；
-         且「高保真产物已交付（fidelity_success/fidelity_degraded）」时不得跑快速保底。
+       - fidelity：评审三态分离（见下方 REVIEW_* 常量，三者互不等价，不得合并成一个桶）：
+         · review_unavailable = 评审服务不可用（**没有评审**）——如实标注才可豁免
+           「已交付必须有评审结果」；
+         · review_failed = 评审**已执行**但评分低于验收线 7 分（评过了，分不够）——
+           不是评审不可用，不再当豁免用；记录里同时缺评审结果视为标记与记录自相矛盾；
+         · review_stale = 评审过期（最终稿哈希 ≠ 已评审稿哈希，证据链问题）——单独记，
+           同样不是评审不可用；
+         另：自动快速保底尝试数 <= 1；且「高保真产物已交付（fidelity_success/fidelity_degraded）」
+         时不得跑快速保底。
   4. 当前能力回归档（regression_tier，只记录不判失败）：体素/层数/颜色/斜面/部位等，
      结构参考 e2e_assert_20.check_objects 的 metrics，便于 tools/e2e_mode20_report.py 复用。
 
@@ -39,8 +46,10 @@ from tools.e2e_assert import (  # noqa: E402
     _colored_cells, draw_request_count, final_gate_state, load_run, review_with_source,
 )
 from tools.e2e_assert_20 import (  # noqa: E402
-    _CHECKS as GENERIC_CHECKS, SLOPE_CHARS, TARGET_RATIO_MIN, _part_cells_by_pattern,
-    _part_counts, _require_parts, _slope_count, _solid, _span_on_axes, _target_blocks,
+    _CHECKS as GENERIC_CHECKS, SLOPE_CHARS, TARGET_BAND_HI, TARGET_BAND_LO,
+    TARGET_RATIO_MIN, _part_cells_by_pattern,
+    _part_counts, _require_parts, _slope_count, _solid, _span_on_axes, _target_band,
+    _target_blocks,
     _cells_of_part,
     assert_generic,
 )
@@ -49,6 +58,25 @@ from tools.e2e_cases_mode20 import case_hash, find_m_case  # noqa: E402
 
 M_CHECKS = {}
 _AXIS_INDEX = {"x": 0, "y": 1, "z": 2}
+
+# ---------------------------------------------------------------- 评审三态
+# 生产侧语义（唯一来源：legogod/workflow_phases.py 的 review_unavailable、
+# legogod/revision_policy.py 的 stop_visual→review_failed、
+# legogod/workflow_artifacts.py 的 review_stale）：
+#   review_unavailable = 评审服务不可用（根本没评审）；
+#   review_failed      = 评审已执行但视觉评分低于验收线 7 分（评过了但分不够）；
+#   review_stale       = 最终稿哈希 ≠ 已评审稿哈希（评审过期，证据链问题）。
+# 三者语义互不等价：断言层必须分开记录，不得合并进同一个「如实不可用」桶。
+REVIEW_UNAVAILABLE = "review_unavailable"
+REVIEW_FAILED = "review_failed"
+REVIEW_STALE = "review_stale"
+REVIEW_STATES = (REVIEW_UNAVAILABLE, REVIEW_FAILED, REVIEW_STALE)
+# 报告/统计用的三态说明（中文，缺证据不编造）。
+REVIEW_STATE_LABELS = {
+    REVIEW_UNAVAILABLE: "评审不可用（服务不可用，没评审）",
+    REVIEW_FAILED: "评审已执行但未达标（评过了，分低于验收线 7）",
+    REVIEW_STALE: "评审过期（最终稿哈希 ≠ 已评审稿哈希）",
+}
 
 
 def _mcheck(name):
@@ -1246,7 +1274,7 @@ def _attempts(record):
 
 
 def _mode_facts(record, review, review_source):
-    """提取并断言模式事实（fast 无评审/无保底；fidelity 评审或如实不可用、保底 <=1）。"""
+    """提取并断言模式事实（fast 无评审/无保底；fidelity 评审三态分离、保底 <=1）。"""
     errors = []
     mode = _record_get(record, "mode")
     mode = str(mode).strip().lower() if mode else None
@@ -1261,14 +1289,40 @@ def _mode_facts(record, review, review_source):
                              if str(item.get("mode") or "").strip().lower() == "fast"]
     fallback_count = len(fallback_attempts) if attempts is not None else None
     revise_visual = counts.get("revise_visual")
+    # ---- 评审三态：三个标记各自独立判定，不得互相顶替 ----
+    review_unavailable = bool(_record_get(record, "reviewUnavailable")
+                              or _record_get(record, "review_unavailable")
+                              or review_flag == REVIEW_UNAVAILABLE)
+    review_failed = bool(_record_get(record, "reviewFailed")
+                         or _record_get(record, "review_failed")
+                         or review_flag == REVIEW_FAILED)
+    review_stale = bool(_record_get(record, "reviewStale")
+                        or _record_get(record, "review_stale")
+                        or review_flag == REVIEW_STALE)
+    if mode == "fast":
+        review_state = "not_reviewed"
+    elif review_stale:
+        review_state = REVIEW_STALE
+    elif review_failed:
+        review_state = REVIEW_FAILED
+    elif review_unavailable:
+        review_state = REVIEW_UNAVAILABLE
+    elif review:
+        review_state = "scored"
+    else:
+        review_state = "missing"
     facts = {
         "mode": mode,
         "outcome": outcome,
         "review_present": bool(review),
         "review_source": review_source,
         "review_flag": review_flag,
-        "review_unavailable": bool(_record_get(record, "reviewUnavailable")
-                                   or review_flag == "review_unavailable"),
+        # 三态布尔（各自只认自己的标记）：review_unavailable 才是「评审不可用」。
+        "review_unavailable": review_unavailable,
+        "review_failed": review_failed,
+        "review_stale": review_stale,
+        "review_state": review_state,
+        "review_state_label": REVIEW_STATE_LABELS.get(review_state),
         "counts": dict(counts),
         "revise_visual": revise_visual,
         "attempts_detail_present": attempts is not None,
@@ -1303,15 +1357,29 @@ def _mode_facts(record, review, review_source):
         if outcome == "fast_fallback":
             errors.append("快速模式结果标记 fast_fallback（快速不得触发自动保底）")
     else:  # fidelity
-        honest_unavailable = (review_flag in ("review_unavailable", "review_failed", "review_stale")
-                              or facts["review_unavailable"])
-        # 只有「高保真产物已交付」才强制要求评审结果或如实不可用标记；
+        # 只有「高保真产物已交付」才强制要求评审结果或如实标注评审不可用；
         # 高保真硬失败 / 自动保底场景在失败前没有评审调用是正常事实，不算伪造。
         delivered = outcome in ("fidelity_success", "fidelity_degraded") \
             or (outcome is None and bool(record.get("ok")))
-        if delivered and not review and not honest_unavailable:
-            errors.append("高保真产物已交付但缺少视觉评审结果，且未如实标注评审不可用"
-                          "（review/reviewFlag 均为空）")
+        if delivered and not review:
+            # 三态分流：只有 review_unavailable（评审服务不可用）可以豁免「已交付必须有评审」；
+            # review_failed（评过了但分不够）与 review_stale（评审过期）都不是「不可用」，
+            # 但它们说明评审确实跑过 —— 记录里反而缺评审结果属于标记与记录自相矛盾。
+            if review_unavailable:
+                pass  # 如实标注评审不可用 → 豁免成立（不编造分数）
+            elif review_failed:
+                errors.append("高保真产物已交付但缺少视觉评审结果，"
+                              "且标记为 review_failed"
+                              "（评审已执行但未达标，不是评审不可用）："
+                              "评审标记与评审记录不一致，评审证据缺失")
+            elif review_stale:
+                errors.append("高保真产物已交付但缺少视觉评审结果，"
+                              "且标记为 review_stale"
+                              "（评审过期：最终稿哈希 ≠ 已评审稿哈希，不是评审不可用）："
+                              "评审标记与评审记录不一致，评审证据缺失")
+            else:
+                errors.append("高保真产物已交付但缺少视觉评审结果，且未如实标注评审不可用"
+                              "（review/reviewFlag 均为空）")
         if fallback_count is not None:
             if fallback_count > 1:
                 errors.append(f"高保真自动保底尝试 {fallback_count} 次 > 1（最多一次）")
@@ -1416,11 +1484,14 @@ def check_objects_m(record, model, solution, case, review_fallback=None):
     gate_source, gate_ok, _gate_errors = final_gate_state(record)
     scale = _record_get(record, "scaleMetrics")
     scale = scale if isinstance(scale, dict) else None
+    band = _target_band(bricks, target)
     requirement_tier = {
         "target_blocks": target,
         "bricks": bricks,
         "bricks_ratio": bricks_ratio,
         "target_blocks_ok": (bricks_ratio >= TARGET_RATIO_MIN) if bricks_ratio is not None else None,
+        "target_band": band,
+        "target_band_ok": band.get("inBand"),
         "require_parts": {"ok": not require_errors, "errors": require_errors},
         "feature_checks": feature_checks,
         "final_gate_ok": gate_ok,
@@ -1460,6 +1531,8 @@ def check_objects_m(record, model, solution, case, review_fallback=None):
         "track": model.get("track"),
         "target_blocks": target, "bricks": bricks, "bricks_ratio": bricks_ratio,
         "target_blocks_ok": requirement_tier["target_blocks_ok"],
+        "target_band": band,
+        "target_band_met": band.get("inBand"),
         "parts": ctx["counts"][0], "solid_parts": ctx["counts"][1],
         "surface_parts": ctx["counts"][2],
         "voxels": voxels, "ops": ops,
@@ -1492,6 +1565,11 @@ def check_objects_m(record, model, solution, case, review_fallback=None):
         "mode_facts_ok": mode_facts["ok"],
         "mode_review_present": mode_facts["review_present"],
         "mode_review_flag": mode_facts["review_flag"],
+        # 评审三态（分开记录）：不可用 / 已执行但未达标 / 过期
+        "mode_review_state": mode_facts["review_state"],
+        "mode_review_unavailable": mode_facts["review_unavailable"],
+        "mode_review_failed": mode_facts["review_failed"],
+        "mode_review_stale": mode_facts["review_stale"],
         "mode_revise_visual": mode_facts["revise_visual"],
         "mode_fallback_count": mode_facts["fallback_count"],
         "assertion_errors": errors,

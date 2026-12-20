@@ -217,6 +217,10 @@ def discover_round(round_dir):
         cid = str(data.get("case") or "").strip().upper()
         if not CASE_RE.match(cid) or cid not in specs:
             continue
+        # 只认规范记录文件名 <CASE>.json：同目录下的辅助文件（如离线补算结果
+        # assertion-eval.json、环境类复跑归档 *_attemptN_infra.json）不是任务单例。
+        if parts[-1] != f"{cid}.json":
+            continue
         if not any(k in data for k in ("assertion", "result", "runRecord", "runId", "taskOk", "outcome")):
             continue
         parent = os.path.dirname(path)

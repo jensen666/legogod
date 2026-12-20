@@ -37,8 +37,14 @@ if ROOT not in sys.path:
 
 # 路线对照实验与浏览器执行器共用同一份路线解析/臂展开逻辑，避免两边不一致。
 from tools.e2e_browser_20 import parse_cases as parse_browser_cases, parse_routes  # noqa: E402
+from legogod import layer_limit  # noqa: E402
 
 ENV_SHAPE_EXPERIMENT = "LEGOGOD_SHAPE_EXPERIMENT"
+# 目标规模功能开关与费用取证开关（单变量对照用；旧版轮次必须关闭前者）。
+ENV_SCALE_DETAIL = "LEGOGOD_SCALE_DETAIL"
+ENV_RECORD_USAGE = "LEGOGOD_RECORD_USAGE"
+# 层数上限（纵向单轴）开关：只注入服务端子进程；不传时剥离继承值，走服务端默认 32 层。
+ENV_MAX_LAYERS = layer_limit.ENV_MAX_LAYERS
 
 
 def log(msg):
@@ -69,6 +75,11 @@ def _service_env(args, routes):
 
     未请求实验时移除继承的同名开关，保证常规轮次（无 --routes/--experiment）服务默认关闭，
     不被父进程环境意外打开实验路由。
+
+    LEGOGOD_SCALE_DETAIL / LEGOGOD_RECORD_USAGE 按本轮需要显式注入或移除：
+    旧版轮次必须保证目标规模开关关闭（单变量对照），验收轮次需要费用取证。
+    LEGOGOD_MAX_LAYERS 由 --max-layers 显式控制（14=旧基线，32=当前默认）：
+    传了就注入该值；未传时移除继承值，确保服务端走默认层数上限，不混入外部环境。
     """
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
@@ -76,6 +87,20 @@ def _service_env(args, routes):
         env[ENV_SHAPE_EXPERIMENT] = "1"
     else:
         env.pop(ENV_SHAPE_EXPERIMENT, None)
+    scale = (getattr(args, "scale_detail", None) or "").strip().lower()
+    if scale in ("on", "1", "true", "yes"):
+        env[ENV_SCALE_DETAIL] = "1"
+    else:
+        env.pop(ENV_SCALE_DETAIL, None)
+    if (getattr(args, "record_usage", None) or False):
+        env[ENV_RECORD_USAGE] = "1"
+    else:
+        env.pop(ENV_RECORD_USAGE, None)
+    max_layers = getattr(args, "max_layers", None)
+    if max_layers is not None:
+        env[ENV_MAX_LAYERS] = str(int(max_layers))
+    else:
+        env.pop(ENV_MAX_LAYERS, None)
     return env
 
 
@@ -125,6 +150,51 @@ def _arm_route_mode(arm, rec):
     return route or "—", mode or (arm or "—")
 
 
+def _scale_detail_effective(records):
+    """从逐题证据回填服务端实际生效值（scaleDetail.effective）。
+
+    requested 是本轮请求/注入值，effective 必须是服务端实际生效值，二者不得混用。
+    逐题证据由 tools/e2e_browser_20.py 从 /api/job 的 run_record.scaleMetrics 反推；
+    没有逐题证据时返回 (None, 原因, [])，由调用方留 null 并写明原因，不猜。
+    """
+    values = []
+    for key, rec in (records or {}).items():
+        eff = (rec or {}).get("scaleDetailEffective") or {}
+        value = eff.get("value")
+        if value:
+            values.append((str(key), value))
+    if not values:
+        return None, "无逐题证据（未采集服务端生效值）", []
+    uniq = sorted({v for _, v in values})
+    if len(uniq) == 1:
+        return uniq[0], f"{len(values)} 例逐题取值一致（{uniq[0]}）", values
+    return "mixed", "逐题取值不一致：" + "，".join(f"{k}={v}" for k, v in values), values
+
+
+def _layer_cap_effective(records):
+    """从逐题运行记录回填服务端实际生效的层数上限（scalePlan.layerCap）。
+
+    requested 只是本轮请求/注入值；只有逐题证据里的 scalePlan.layerCap 才代表
+    服务端在产线里真正生效的 MAX_LAYERS。无证据返回 (None, 原因, [])，不猜。
+    """
+    values = []
+    for key, rec in (records or {}).items():
+        rec = rec if isinstance(rec, dict) else {}
+        rr = rec.get("runRecord") if isinstance(rec.get("runRecord"), dict) else {}
+        result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+        plan = rr.get("scalePlan") or result.get("scalePlan") or {}
+        cap = plan.get("layerCap") if isinstance(plan, dict) else None
+        if isinstance(cap, bool) or not isinstance(cap, (int, float)):
+            continue
+        values.append((str(key), int(cap)))
+    if not values:
+        return None, "无逐题证据（未采集服务端生效层数上限）", []
+    uniq = sorted({v for _, v in values})
+    if len(uniq) == 1:
+        return uniq[0], f"{len(values)} 例逐题取值一致（{uniq[0]}）", values
+    return "mixed", "逐题取值不一致：" + "，".join(f"{k}={v}" for k, v in values), values
+
+
 def _check_failures(keys, records):
     """汇总路线/模式核对未通过的臂名：供 round-summary.md 与运行日志共用。"""
     bad_route, bad_mode = [], []
@@ -148,6 +218,9 @@ def environment_snapshot(args, started_at, routes=None, started_service=True):
         model_file = cfg.get("model")
     except Exception as exc:  # noqa: BLE001
         model_file = f"(配置读取失败：{exc})"
+    # 本轮请求的目标规模开关取值（注入值）；服务端实际生效值由逐题证据回填。
+    scale_requested = str(getattr(args, "scale_detail", "") or "").strip().lower() in (
+        "on", "1", "true", "yes")
     snap = {
         "label": args.label,
         "startedAt": started_at,
@@ -167,6 +240,46 @@ def environment_snapshot(args, started_at, routes=None, started_service=True):
         "worktreeDirty": bool(_git(["status", "--porcelain"]).strip()),
         "worktreeStatus": _git(["status", "--porcelain"])[:4000],
         "frozenNote": args.frozen_note or "",
+        # 本轮版本标签（old/new）：新旧对照必须显式标注，避免混淆两轮产物
+        "variant": getattr(args, "variant", None),
+        # 目标规模功能开关：requested 是本轮请求/注入值，effective 必须是服务端实际生效值，
+        # 两者不得混用——LEGOGOD_SCALE_DETAIL 只注入服务端子进程，跑批器进程自己的环境
+        # 说明不了服务端行为（逐题 env 快照曾因此恒为 off，不能当开关证据）。
+        # effective 由逐题证据回填（main 里按 records 汇总），没有逐题证据时留 null 并写明原因。
+        "scaleDetail": {"envVar": ENV_SCALE_DETAIL,
+                        "requested": getattr(args, "scale_detail", None),
+                        "injected": bool(scale_requested and started_service),
+                        "effective": None,
+                        "effectiveSource": "逐题 /api/job 的 result.run_record.scaleMetrics",
+                        "effectiveNote": None,
+                        "effectiveValues": [],
+                        "note": "requested=本轮请求值；injected=是否真的注入了服务端子进程；"
+                                "effective=服务端实际生效值（由逐题证据回填，无证据时为 null）"},
+        # 层数上限（纵向单轴）单变量留证：requested=--max-layers 值（None=走默认）；
+        # injected=是否注入服务端子进程；effective 由逐题 scalePlan.layerCap 回填。
+        "layerCap": {"envVar": ENV_MAX_LAYERS,
+                     "requested": getattr(args, "max_layers", None),
+                     "default": layer_limit.DEFAULT_MAX_LAYERS,
+                     "allowedRange": [layer_limit.MIN_MAX_LAYERS,
+                                      layer_limit.MAX_MAX_LAYERS],
+                     "injected": bool(getattr(args, "max_layers", None) is not None
+                                      and started_service),
+                     "effective": None,
+                     "effectiveSource": "逐题 /api/job 的 result.run_record.scalePlan.layerCap",
+                     "effectiveNote": None,
+                     "effectiveValues": [],
+                     "note": f"requested=本轮请求值（None=不注入，服务端默认 "
+                             f"{layer_limit.DEFAULT_MAX_LAYERS} 层）；"
+                             "effective=服务端实际生效值（由逐题证据回填，无证据时为 null）"},
+        "recordUsage": {"envVar": ENV_RECORD_USAGE,
+                        "requested": bool(getattr(args, "record_usage", False)),
+                        "note": "开启后 run 记录落盘逐次调用/用量/费用；未开启时费用不可核验"},
+        # 环境原因（模型端点 429）同条件复跑：只复跑、不排除失败样本。
+        # 首跑失败记录归档在 <CASE>/<arm>/env-failed-r*.json，复跑记录带 envRetried 标记。
+        "envRetry": {"rounds": int(getattr(args, "env_retry_rounds", 0) or 0),
+                     "cooldownS": float(getattr(args, "env_retry_cooldown", 0) or 0),
+                     "policy": "模型端点 429 属环境原因，同条件复跑并逐条披露；产品类失败不重跑；"
+                               "分母仍为发起任务数，不排除任何失败样本"},
         # 路线对照实验：routes 为 None 表示常规轮次；实验开关与注入情况逐轮留证。
         "routes": list(routes) if routes else None,
         "shapeExperiment": _shape_experiment_snapshot(args, routes, started_service),
@@ -181,8 +294,13 @@ def environment_snapshot(args, started_at, routes=None, started_service=True):
                                        "LEGOGOD_CHAIN_ORDER", "LEGOGOD_DYNAMIC_QUOTA",
                                        "LEGOGOD_STRUCT_CANDIDATES", "LEGOGOD_DYNAMIC_DRAW_BUDGET",
                                        "LEGOGOD_GEOMETRY_CONTRACT",
+                                       ENV_SCALE_DETAIL, ENV_RECORD_USAGE,
+                                       ENV_MAX_LAYERS,
                                        ENV_SHAPE_EXPERIMENT, "LEGOGOD_SHAPE_ROUTE",
                                        "LEGOGOD_VISION_MODEL", "LEGOGOD_IMAGE_MODEL")},
+        # 注意：experimentEnv 读的是跑批器进程自身的环境；服务端子进程的实际环境见
+        # scaleDetail.injected / scaleDetail.effective（后者才是服务端生效值）。
+        "experimentEnvNote": "跑批器进程自身的环境变量，不代表服务端子进程的实际环境",
     }
     return snap
 
@@ -345,6 +463,17 @@ def _summary_markdown(env, case_ids, records, outdir, modes=None, routes=None, a
              f"- 实际模型配置：`{env['modelConfigured']}`（环境变量覆盖：{env['modelEnvVar'] or '无'}）",
              f"- 并发：{env['concurrency']}；单例墙钟上限：{env['timeoutS']}s；服务：{env['baseUrl']}",
              f"- 案例：{env['cases']}"]
+    sd = env.get("scaleDetail") or {}
+    if sd:
+        # 请求值与生效值分开写清：requested 只是本轮请求/注入值，生效值才有证据支撑
+        lines.append(f"- 目标规模开关：请求={sd.get('requested')}；注入服务端子进程="
+                     f"{sd.get('injected')}；服务端实际生效值={sd.get('effective') or '未知'}"
+                     f"（{sd.get('effectiveNote') or '未回填'}）")
+    lc = env.get("layerCap") or {}
+    if lc and (lc.get("requested") is not None or lc.get("effective") is not None):
+        lines.append(f"- 层数上限：请求={lc.get('requested')}；注入服务端子进程="
+                     f"{lc.get('injected')}；服务端实际生效值={lc.get('effective') or '未知'}"
+                     f"（{lc.get('effectiveNote') or '未回填'}）")
     if route_mode:
         lines.append(f"- 路线臂：{', '.join(routes)}（同一案例各臂相邻提交，奇偶案例交换先后；"
                      "经 X-Legogod-Shape-Route 请求头路由，实测 shapeRoute 逐例核对）")
@@ -398,6 +527,15 @@ def _summary_markdown(env, case_ids, records, outdir, modes=None, routes=None, a
                          f"{rec.get('elapsedFinal') or rec.get('elapsedS')} | {metrics.get('voxels')} | "
                          f"{metrics.get('parts')} | {review_text} |")
     lines += ["", f"任务完成 {delivered}/{total}；结果断言通过 {asserted}/{total}。", ""]
+    retried = []
+    for cid, arm in keys:
+        rec = (records.get((cid, arm)) if (dual or route_mode) else records.get(cid)) or {}
+        if rec.get("envRetried"):
+            retried.append("%s/%s(r%s)" % (cid, arm or "—", rec.get("envRetryPass") or "?"))
+    if retried:
+        lines.append(f"环境原因（模型端点 429）同条件复跑 {len(retried)} 个任务："
+                     + "、".join(retried) + "。首跑失败记录见各臂 `env-failed-r*.json`，"
+                     "复跑记录带 `envRetried`/`envRetryPass` 标记；分母仍为发起任务数。")
     if route_mode:
         bad_route, bad_mode = _check_failures(keys, records)
         lines.append(f"路线核对未通过：{', '.join(bad_route) or '无'}；"
@@ -424,6 +562,8 @@ def main(argv=None):
     ap.add_argument("--label", default="dev")
     ap.add_argument("--port", type=int, default=8611)
     ap.add_argument("--concurrency", type=int, default=3)
+    ap.add_argument("--stagger", type=float, default=0.0,
+                    help="相邻任务提交的错峰间隔（秒）：降低模型端点瞬时并发，避免 429 限流")
     ap.add_argument("--timeout", type=int, default=2100)
     ap.add_argument("--frozen-note", default="", help="冻结确认轮填写冻结说明（代码/断言冻结口径）")
     ap.add_argument("--modes", default=None,
@@ -436,10 +576,34 @@ def main(argv=None):
                          "--routes 时自动开启")
     ap.add_argument("--budget", type=float, default=None,
                     help="单题费用上限（记录到 environment.json；不自动拦截）")
+    ap.add_argument("--scale-detail", choices=("on", "off"), default="off",
+                    help="目标规模功能开关（LEGOGOD_SCALE_DETAIL）：on=本轮启用新功能，"
+                         "off=旧版对照（默认关闭，保证单变量对照）")
+    ap.add_argument("--max-layers", type=int, default=None,
+                    help=f"层数上限（LEGOGOD_MAX_LAYERS，2..32；当前默认 "
+                         f"{layer_limit.DEFAULT_MAX_LAYERS}）：如 14=旧基线回退；"
+                         "只注入服务端子进程并逐题回填实际生效值。不传=不注入，走服务端默认")
+    ap.add_argument("--record-usage", action="store_true",
+                    help="在 run 记录里落盘逐次调用/用量/费用（LEGOGOD_RECORD_USAGE=1）；"
+                         "验收取证需要，否则费用不可核验")
+    ap.add_argument("--env-retry-rounds", type=int, default=0,
+                    help="因模型端点限流（HTTP 429）等环境原因失败的任务，同条件复跑的轮数"
+                         "（复跑记录留痕，分母不变）")
+    ap.add_argument("--env-retry-cooldown", type=float, default=180.0,
+                    help="环境原因复跑前的冷却时间（秒）")
+    ap.add_argument("--variant", default=None,
+                    help="本轮版本标签（如 old/new），写入 environment.json 便于新旧对照")
     ap.add_argument("--skip-boundaries", action="store_true")
     ap.add_argument("--no-server", action="store_true", help="复用外部已启动的服务（调试用）")
     ap.add_argument("--skip-run", action="store_true", help="只做取证/汇总（复用已有单例 JSON）")
+    ap.add_argument("--resume", action="store_true",
+                    help="断点续跑：跳过本轮已完成案例（与 --skip-run 的「只汇总」不同）")
     args = ap.parse_args(argv)
+    if args.max_layers is not None and not (
+            layer_limit.MIN_MAX_LAYERS <= args.max_layers <= layer_limit.MAX_MAX_LAYERS):
+        ap.error("--max-layers 必须在 %d..%d 之间（当前 %r）"
+                 % (layer_limit.MIN_MAX_LAYERS, layer_limit.MAX_MAX_LAYERS,
+                    args.max_layers))
 
     routes = parse_routes(args.routes) if args.routes is not None else None
     modes = [x.strip() for x in args.modes.split(",") if x.strip()] if args.modes else None
@@ -471,6 +635,8 @@ def main(argv=None):
                 if _experiment_requested(args, routes):
                     log(f"实验开关：注入 {ENV_SHAPE_EXPERIMENT}=1"
                         f"（来源：{'--routes' if routes else '--experiment'}）")
+                if getattr(args, "max_layers", None) is not None:
+                    log(f"层数上限：注入 {ENV_MAX_LAYERS}={args.max_layers}（服务端子进程）")
                 envlog = os.path.join(outdir, "server.log")
                 handle = open(envlog, "w", encoding="utf-8")
                 child_env = _service_env(args, routes)
@@ -484,12 +650,22 @@ def main(argv=None):
             cmd = [sys.executable, "-m", "tools.e2e_browser_20", "--base-url", base_url,
                    "--cases", args.cases, "--concurrency", str(args.concurrency),
                    "--timeout", str(args.timeout), "--out", outdir, "--allow-failures"]
+            if getattr(args, "stagger", 0):
+                # 错峰提交：模型端点限流时降低瞬时并发压力（只影响提交节奏，不改判定口径）
+                cmd += ["--stagger", str(args.stagger)]
             if modes:
                 cmd += ["--modes", ",".join(modes)]
             if routes:
                 cmd += ["--routes", ",".join(routes)]
             if args.skip_boundaries:
                 cmd.append("--skip-boundaries")
+            if getattr(args, "resume", False):
+                # 断点续跑：跳过本轮已完成的案例（不是 --skip-run 的「只汇总」语义）
+                cmd.append("--resume")
+            if int(getattr(args, "env_retry_rounds", 0) or 0) > 0:
+                # 环境原因（模型端点 429）同条件复跑：复跑留痕、分母不变
+                cmd += ["--env-retry-rounds", str(args.env_retry_rounds),
+                        "--env-retry-cooldown", str(args.env_retry_cooldown)]
             log("运行：" + " ".join(cmd))
             code = subprocess.call(cmd, cwd=ROOT, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
             log(f"浏览器执行器退出码 {code}（--allow-failures：退出码 0 不代表验收通过）")
@@ -541,6 +717,27 @@ def main(argv=None):
             log(f"⚠ 路线核对未通过：{bad_route}")
         if bad_mode:
             log(f"⚠ 模式核对未通过：{bad_mode}")
+    # 服务端实际生效值由逐题证据回填（requested 只是本轮请求/注入值，不得当成生效值）
+    effective, effective_note, effective_values = _scale_detail_effective(records)
+    env["scaleDetail"]["effective"] = effective
+    env["scaleDetail"]["effectiveNote"] = effective_note
+    env["scaleDetail"]["effectiveValues"] = effective_values
+    log(f"目标规模开关：请求={env['scaleDetail']['requested']} "
+        f"注入={env['scaleDetail']['injected']} 服务端生效值={effective or '未知'}"
+        f"（{effective_note}）")
+    cap_effective, cap_note, cap_values = _layer_cap_effective(records)
+    env["layerCap"]["effective"] = cap_effective
+    env["layerCap"]["effectiveNote"] = cap_note
+    env["layerCap"]["effectiveValues"] = cap_values
+    cap_req = env["layerCap"]["requested"]
+    expected_cap = cap_req if cap_req is not None else layer_limit.DEFAULT_MAX_LAYERS
+    env["layerCap"]["consistent"] = (
+        None if (cap_req is None and cap_effective is None) else (cap_effective == expected_cap))
+    if cap_req is not None:
+        log(f"层数上限：请求={cap_req} 注入={env['layerCap']['injected']} "
+            f"服务端生效值={cap_effective or '未知'}（{cap_note}）")
+        if cap_effective is not None and cap_effective != expected_cap:
+            log(f"⚠ 层数上限请求 {expected_cap} 与服务端生效 {cap_effective} 不一致")
     with open(os.path.join(outdir, "environment.json"), "w", encoding="utf-8") as f:
         json.dump(env, f, ensure_ascii=False, indent=1)
     path = _summary_markdown(env, case_ids, records, outdir, modes=modes,

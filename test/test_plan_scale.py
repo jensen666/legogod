@@ -252,12 +252,24 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(m["targetBlocks"], 200)
         self.assertAlmostEqual(m["targetBlocksRatio"], 0.4)
 
-    def test_plan_target_wins_over_desc(self):
-        """规划给了 targetBlocks 时以规划为准（需求原文只作缺失兜底）。"""
+    def test_desc_target_wins_over_plan(self):
+        """需求 §三.1：目标以用户原文为准，规划自报的 targetBlocks 不能覆盖原文。
+
+        口径变更（2026-12-18）：原先是「规划优先、原文兜底」，会让模型下调后的
+        数字变成达标基准，也会在无目标时凭空加上规模约束。
+        """
         m = ps.metrics(_plan(targetBlocks=400), self._model(650), pieces=80,
                        desc="一座塔，目标约 200 块积木")
-        self.assertEqual(m["targetBlocks"], 400)
-        self.assertAlmostEqual(m["targetBlocksRatio"], 0.2)
+        self.assertEqual(m["targetBlocks"], 200)
+        self.assertAlmostEqual(m["targetBlocksRatio"], 0.4)
+
+    def test_plan_target_not_used_when_desc_has_no_target(self):
+        """原文没有目标 → 没有目标：不得回落到规划自报数字（§三.1）。"""
+        m = ps.metrics(_plan(targetBlocks=400), self._model(650), pieces=80,
+                       desc="一座塔")
+        self.assertIsNone(m["targetBlocks"])
+        self.assertIsNone(m["targetBlocksRatio"])
+        self.assertEqual(m["targetBlocksStatus"], "none")
 
     def test_workflow_artifacts_scale_metrics_uses_desc_fallback(self):
         """run/job 记录装配走同一兜底：scaleMetrics 必须带 targetBlocks 与重算后的比例。"""

@@ -19,6 +19,7 @@ from . import geometry_contract as gc
 from . import part_binding as pb
 from . import part_gate
 from . import revision_policy as rp
+from . import scale_detail
 from . import shape_improve
 from . import voxel_ops as vo
 from .agent import MAX_REVISE_COLOR_OPS, MAX_REVISE_OPS, validate_design_syntax
@@ -152,14 +153,15 @@ def validate_ops_candidate(chain, ops, *, name, slug, features, notes, default_p
 
 
 def save_draw_draft(chain, args, bundle, contract_errors=None, obligation_errors=None,
-                    obligation_result=None):
-    """把编译通过但门禁/契约/需求几何义务未过的候选保存为内存草稿（不晋升正式版本）。
+                    obligation_result=None, scale_errors=None):
+    """把编译通过但门禁/契约/需求几何义务/规模未过的候选保存为内存草稿（不晋升正式版本）。
 
     历史最佳草稿按冻结的结构化排序键选择（gate_replay.rank_key_gate：先受影响部位数、
     再错误格总数、再严重度；平手保留先出现的，稳定）；需求几何义务失败的草稿按失败条数
     排序（越少越优先，仍保持 4 元组契约），便于预算耗尽时取更优候选。
     contract_errors 非空表示门禁干净但几何契约未过；obligation_errors 非空表示门禁/契约
-    干净但核心需求几何义务未过（签名前缀 shape:）。
+    干净但核心需求几何义务未过（签名前缀 shape:）；scale_errors 非空表示门禁/契约/义务
+    干净但目标规模的体量预算未过（签名前缀 scale:）。
     """
     obls = []
     for v in (obligation_errors or []):
@@ -168,6 +170,13 @@ def save_draw_draft(chain, args, bundle, contract_errors=None, obligation_errors
                          "message": str(v.get("message") or v.get("label") or v.get("id") or "")[:240]})
         else:
             obls.append({"id": None, "label": None, "message": str(v)[:240]})
+    scals = []
+    for v in (scale_errors or []):
+        if isinstance(v, dict):
+            scals.append({"id": v.get("kind"), "label": v.get("kind"),
+                          "message": str(v.get("message") or v.get("kind") or "")[:240]})
+        else:
+            scals.append({"id": None, "label": None, "message": str(v)[:240]})
     if bundle["gate_errs"]:
         signature = "gate:" + dbudget.fingerprint("gate", bundle["gate_errs"],
                                                   bundle["bad_part_ids"])["digest"]
@@ -177,6 +186,9 @@ def save_draw_draft(chain, args, bundle, contract_errors=None, obligation_errors
     elif obls:
         signature = "shape:" + dbudget.fingerprint(
             "shape", [v["message"] for v in obls])["digest"]
+    elif scals:
+        signature = "scale:" + dbudget.fingerprint(
+            "scale", [v["message"] for v in scals])["digest"]
     else:
         signature = dbudget.fingerprint("gate", [], [])["digest"]
     rank = gate_replay.rank_key_gate(
@@ -185,6 +197,9 @@ def save_draw_draft(chain, args, bundle, contract_errors=None, obligation_errors
     if obls and not bundle["gate_errs"] and not contract_errors:
         # 门禁/契约干净但义务失败：按失败义务条数排序，避免预算耗尽时选到更差草稿
         rank = (0, len(obls), 0, ())
+    elif scals and not bundle["gate_errs"] and not contract_errors and not obls:
+        # 门禁/契约/义务干净但体量未达标：按违规条数排序（越少越优先）
+        rank = (0, len(scals), 0, ())
     chain.draft = {
         "args": args, "ops": bundle["ops"], "model": bundle["model"],
         "assign": bundle["assign"], "parts_norm": bundle["bound"]["parts"],
@@ -195,6 +210,7 @@ def save_draw_draft(chain, args, bundle, contract_errors=None, obligation_errors
         "contract_errors": [dict(v) for v in (contract_errors or [])],
         "obligation_errors": obls,
         "obligation_result": obligation_result,
+        "scale_errors": scals,
         "rank": rank,
         "signature": signature,
     }
@@ -284,6 +300,11 @@ def accept_design3(chain, args, max_redraws):
             chain.observe("算子编译结果破坏了部位契约：\n- " + "\n- ".join(errs[:8])
                           + "\n请修正后重新输出完整 save_design3。")
         return False
+    # 需求几何义务检查先执行并留证（需求 §4.5 M05：门禁先失败时，门洞/垛口等
+    # 关键部位的检查证据也必须留下，否则无法判断「支撑修订后的门洞、垛口」是否达标）。
+    # 拒绝顺序仍以门禁/契约为先，不改变既有打回语义。
+    shape_result, shape_failed = shape_improve.evaluate_candidate(
+        chain, bundle["model"], bundle["assign"], bundle["bound"]["parts"], stage="draw")
     if bundle["gate_errs"]:
         chain.record_rejection("gate", bundle["gate_errs"][0], part_ids=bundle["bad_part_ids"])
         chain.failures.append({"kind": "gate", "stage": "draw_draft",
@@ -293,8 +314,6 @@ def accept_design3(chain, args, max_redraws):
     contract_violations = _run_contract(chain, bundle["model"])
     if contract_violations:
         return _reject_by_contract(chain, args, bundle, contract_violations)
-    shape_result, shape_failed = shape_improve.evaluate_candidate(
-        chain, bundle["model"], bundle["assign"], bundle["bound"]["parts"], stage="draw")
     if shape_failed:
         msgs = _shape_error_messages(shape_failed)
         chain.record_rejection("shape", msgs[0] if msgs else "需求几何义务未通过",
@@ -312,10 +331,32 @@ def accept_design3(chain, args, max_redraws):
         chain.shape_quality = shape_result
         chain.emit("info", "需求几何义务检查通过（"
                    f"{shape_result.get('passed')}/{shape_result.get('total')}）")
+    scale_violations, _scale_result = scale_detail.evaluate_candidate(
+        chain, bundle["model"], stage="draw",
+        parts=bundle["bound"]["parts"], assignment=bundle["assign"])
+    if scale_violations:
+        _reject_by_scale(chain, args, bundle, scale_violations,
+                         allow_redraw=(getattr(chain, "redraws", 0) < max_redraws))
+        return False
     promote_candidate(chain, bundle["model"], bundle["bound"], bundle["ops"],
                       str(args.get("defaultPart") or "").strip() or (
                           chain.parts_norm[0]["id"] if chain.parts_norm else None))
     return True
+
+
+def _reject_by_scale(chain, args, bundle, violations, allow_redraw=True):
+    """规模预算未过的统一打回：存草稿 + 数值反馈，不晋升、不计修订。"""
+    msgs = [str(v.get("message") or v.get("kind") or "") for v in violations
+            if isinstance(v, dict)]
+    chain.record_rejection("scale", msgs[0] if msgs else "目标规模未达标", part_ids=[])
+    chain.failures.append({"kind": "scale", "stage": "draw_draft",
+                           "errors": [m[:200] for m in msgs[:8]]})
+    draft = save_draw_draft(chain, args, bundle, scale_errors=violations)
+    text = scale_detail.feedback_text(chain, violations, base_revision=DRAFT_BASE_REVISION,
+                                       allow_redraw=allow_redraw)
+    if text:
+        chain.observe(text)
+    return draft
 
 
 def apply_draft_revision(chain, patch):
@@ -401,6 +442,12 @@ def apply_draft_revision(chain, patch):
         return False
     if shape_result is not None:
         chain.shape_quality = shape_result
+    scale_violations, _scale_result = scale_detail.evaluate_candidate(
+        chain, bundle["model"], stage="draft_revision",
+        parts=bundle["bound"]["parts"], assignment=bundle["assign"])
+    if scale_violations:
+        _reject_by_scale(chain, draft["args"], bundle, scale_violations, allow_redraw=True)
+        return False
     promote_candidate(chain, bundle["model"], bundle["bound"], bundle["ops"],
                       draft["default_part"])
     return True
@@ -487,6 +534,50 @@ def apply_ops_revision(chain, patch, max_geo_ops, max_color_ops):
             chain, "revise", after_result, bundle["model"],
             hard_failed=shape_improve.hard_failures(chain, after_result))
         chain.shape_quality = after_result
+
+    # 目标规模护栏：算子级修订不得把体量撑出目标规模上限（需求 §三.1/§三.3）。
+    # 草稿修订路径（apply_draft_revision）与画稿路径（apply_ops_candidate）已有
+    # 同类校验，此处补齐，否则高保真修订会成为绕过体量上限的旁路。
+    scale_violations, _scale_result = scale_detail.evaluate_candidate(
+        chain, bundle["model"], stage="ops_revision",
+        parts=bundle["bound"]["parts"], assignment=bundle["assign"])
+    if scale_violations:
+        msgs = [str(v.get("message") or v.get("kind") or "") for v in scale_violations
+                if isinstance(v, dict)]
+        chain.record_rejection("scale", msgs[0] if msgs else "目标规模未达标", part_ids=[])
+        chain.failures.append({"kind": "scale", "stage": "ops_revision",
+                               "errors": [m[:200] for m in msgs[:8]]})
+        text = scale_detail.feedback_text(chain, scale_violations,
+                                          base_revision=base_rev,
+                                          allow_redraw=True)
+        if text:
+            chain.observe(text)
+        return False
+
+    # 高保真视觉修订的结构回归护栏（2026-12-19 第四轮）：视觉阶段开始前 class1 预检已通过
+    # （基线结构合法），视觉修订若引入新的无支撑/断连体素，会在后续求解阶段才爆
+    # coverage/disconnected，拖成 fast_fallback 或 degraded。这里在候选合并前就地打回，
+    # 让模型在视觉修订请求内修正；只拦「基线没有的新增错误格」，不改变降级流与既有基线。
+    pending_cls = (getattr(chain, "pending_revision", None) or {}).get("cls")
+    if pending_cls == "visual" and chain.model is not None:
+        try:
+            from .agent import precheck_details
+            base_pre = precheck_details(chain.model)
+            new_pre = precheck_details(bundle["model"])
+            base_cells = {tuple(c) for c in (base_pre.get("error_cells") or [])}
+            new_cells = [tuple(c) for c in (new_pre.get("error_cells") or [])
+                         if tuple(c) not in base_cells]
+            if new_cells:
+                cells_txt = "；".join(f"(x={x},y={y},z={z})" for x, y, z in new_cells[:6])
+                msg = ("视觉修订引入了新的结构问题（上一有效版本未变，不计视觉修订次数）："
+                       f"{new_pre.get('errors', [''])[0][:180]}｜新增错误格：{cells_txt}。"
+                       "请把新增装饰/改动的每个格都做成受支撑或可跨接的实体，"
+                       "不得引入新的悬空、无支撑或断连。")
+                chain.record_rejection("visual_precheck", msg[:240], part_ids=[])
+                chain.observe(msg)
+                return False
+        except Exception as exc:  # noqa: BLE001 - 护栏异常不阻断既有修订
+            chain.emit("info", f"视觉修订结构回归检查异常（按既有规则继续）：{exc}")
 
     rp.note_accepted_geo(chain, geo_changed, len(old_ops))
     chain.ops = new_ops

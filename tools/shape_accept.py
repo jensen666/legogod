@@ -1987,12 +1987,24 @@ def generate_pair_views(rows, old_round, new_round, out_dir, seed=DEFAULT_SEED,
         case, mode = row["case"], row["mode"]
         old_arm = _arm_name_of(old_round, row["old"], case, mode)
         new_arm = _arm_name_of(new_round, row["new"], case, mode)
-        old_model, old_rev = sv.find_final_model(old_round, case, old_arm)
-        new_model, new_rev = sv.find_final_model(new_round, case, new_arm)
-        if not old_model or not new_model:
-            failed.append({"key": row["key"], "reason": "最终 model 缺失",
-                           "oldModel": _rel(old_model), "newModel": _rel(new_model)})
+        # 严格关联：按 run 记录取「交付成功且 model+solution 同 run」的那一版；
+        # 关联不上就单列，绝不渲染跨 run 的串版本图。
+        old_delivered = sv.find_delivered_version(old_round, case, old_arm)
+        new_delivered = sv.find_delivered_version(new_round, case, new_arm)
+        unlinked = []
+        for side_name, delivered in (("old", old_delivered), ("new", new_delivered)):
+            if not delivered.delivered:
+                unlinked.append({"side": side_name, "reason": delivered.reason})
+        if unlinked:
+            failed.append({
+                "key": row["key"],
+                "reason": "无法严格关联交付版本（model 与 solution 必须同 run）",
+                "sides": unlinked,
+                "oldArm": old_arm, "newArm": new_arm,
+            })
             continue
+        old_model, old_rev = old_delivered.model_path, old_delivered.revision
+        new_model, new_rev = new_delivered.model_path, new_delivered.revision
         left_side = _pair_side_mapping(seed, case, mode)
         sides = {"left": left_side, "right": "new" if left_side == "old" else "old"}
         pair_no = len(pairs) + 1
@@ -2016,12 +2028,16 @@ def generate_pair_views(rows, old_round, new_round, out_dir, seed=DEFAULT_SEED,
                 failed.append({"key": row["key"], "side": side_name, "reason": "渲染产物缺失"})
                 ok = False
                 break
+            delivered = old_delivered if side_name == "old" else new_delivered
             rendered[pos] = {
                 "side": side_name, "image": sheet_rel,
                 "imageAbs": os.path.join(views_dir, sheet_rel.replace("/", os.sep)),
                 "views": views_rel, "sha256": _sha256_file(os.path.join(views_dir, sheet_rel)),
                 "modelPath": _rel(old_model if side_name == "old" else new_model),
                 "revision": old_rev if side_name == "old" else new_rev,
+                "runId": delivered.run_id,
+                "solutionPath": _rel(delivered.solution_path),
+                "sameRun": entry.get("sameRun"),
                 "voxels": entry.get("voxels"), "parts": entry.get("parts"),
             }
         if not ok:
@@ -2056,6 +2072,9 @@ def generate_pair_views(rows, old_round, new_round, out_dir, seed=DEFAULT_SEED,
                   "reviewSheet": _rel(os.path.join(review_dir, "review-sheet.json")),
                   "reviewSheetMd": _rel(os.path.join(review_dir, "review-sheet.md")),
                   "reviewTemplate": _rel(os.path.join(review_dir, "review-template.json"))},
+        "versionRule": "每侧按 run 记录严格关联交付版本：只认 ok 为真且 artifacts 同时含 "
+                       "model_rNNN/solution_rNNN 的 run，并强制 model 与 solution 同 run；"
+                       "关联不上单列 failed/skipped 并写明原因，绝不渲染串版本图",
         "note": "仅两侧都交付的同题进入匿名对照；单侧交付单列于可靠性指标，不作为视觉胜场。",
     }
     _write_json(os.path.join(views_dir, "manifest.json"), manifest)

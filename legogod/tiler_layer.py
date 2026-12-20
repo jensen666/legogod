@@ -17,20 +17,22 @@ class TilerCancelled(Exception):
     """外部取消信号（should_stop 返回 True）触发立即中止搜索。"""
 
 
-def find_unsupported(typed, below_typed, cell_color=None, above=None):
+def find_unsupported(typed, below_typed, cell_color=None, above=None, below_solid=None):
     """返回本层无论如何铺砖都无法满足支撑或模具配对的体素列表。
 
     元素是 (x, z, reason) 三元组，额外带 A.3.5 稳定原因码 .code；旧的三元解包完全兼容。
     判定与旧实现逐条一致，实现在 support_reasons.py（带码版本）。
     """
     from .support_reasons import find_unsupported_coded
-    return find_unsupported_coded(typed, below_typed, cell_color, above)
+    return find_unsupported_coded(typed, below_typed, cell_color, above,
+                                  below_solid=below_solid)
 
 
-def precheck_support(typed, below, cell_color=None, above=None):
+def precheck_support(typed, below, cell_color=None, above=None, below_solid=None):
     """铺砖前单层支撑预检：返回首条不可行原因字符串，全部可行时返回 None。"""
     below_typed = None if below is None else {c: SOLID_CHAR for c in below}
-    bad = find_unsupported(typed, below_typed, cell_color, above=above)
+    bad = find_unsupported(typed, below_typed, cell_color, above=above,
+                           below_solid=below_solid)
     if not bad:
         return None
     x, z, reason = bad[0]
@@ -49,13 +51,20 @@ def color_order(target_color, allow_fallback):
     return [target_color] + same + other
 
 
-def _candidate_parts(target_color, allow_fallback):
-    """构造矩形砖候选零件列表（按颜色优先级排列）。"""
+def _candidate_parts(target_color, allow_fallback, max_area=None):
+    """构造矩形砖候选零件列表（按颜色优先级排列）。
+
+    max_area 给定时只保留覆盖体素数不超过它的砖（受控细分）：
+    同一几何用更小的砖铺可以明显提高块数，但不会退化成 1×1 碎砖
+    （需求 §三.5：不得为达标而机械拆分大砖）。None 表示沿用现状（大砖优先）。
+    """
     out = []
     for color in color_order(target_color, allow_fallback):
         for shape_id in RECT_SHAPES:
             part = part_for(shape_id, color) if color else PART_MAP[shape_id]
             if part:
+                if max_area is not None and (part["w"] * part["d"]) > max_area:
+                    continue
                 out.append(part)
     return out
 
@@ -90,15 +99,31 @@ def _slope_parts_for(ch, target_color, allow_fallback, cache):
 def solve_layer(typed, below, inventory, rng, target_color=None, allow_fallback=False,
                 below_owners=None, below_components=None, merge_first=None, cell_color=None,
                 max_backtrack=None, restarts=None, deadline=None, border_first=False,
-                should_stop=None, hang_ok=None, primary_axis="z", default_color=None):
-    """启发式回溯铺单层：奇偶层正交主轴扫描 + 无参字典序错缝择优。"""
+                should_stop=None, hang_ok=None, primary_axis="z", default_color=None,
+                max_area=None, min_hang_studs=1):
+    """启发式回溯铺单层：奇偶层正交主轴扫描 + 无参字典序错缝择优。
+
+    max_area 给定时只允许使用覆盖体素数不超过它的砖（受控细分，见 _candidate_parts）。
+    min_hang_studs=2 时，只有下方无承托的「吊挂砖」必须覆盖至少 2 个 hang_ok 凸点
+    （单锁扣悬吊的严格重试模式，默认 1 保持既有行为）。
+    """
     if max_backtrack is None:
         max_backtrack = MAX_BACKTRACK
     if restarts is None:
         restarts = RESTARTS
     hang_ok = hang_ok or set()
+    need_hang = 2 if int(min_hang_studs or 1) > 1 else 1
+
+    def _anchor_ok(cs):
+        """砖候选的承托/吊挂条件：有下方承托直接通过；否则按需要的 hang 凸点数判定。"""
+        if below is None:
+            return True
+        if any(c in below for c in cs):
+            return True
+        return sum(1 for c in cs if c in hang_ok) >= need_hang
+
     cellset = set(typed.keys())
-    rect_parts = _candidate_parts(target_color, allow_fallback)
+    rect_parts = _candidate_parts(target_color, allow_fallback, max_area=max_area)
     color_rank = {p["id"]: i for i, p in enumerate(rect_parts)}
     slope_cache = {}
 
@@ -187,11 +212,11 @@ def solve_layer(typed, below, inventory, rng, target_color=None, allow_fallback=
                     if part.get("rootMask"):
                         roots = root_cells(part, px, pz, False) or []
                         tips = [c for c in cs if c not in roots]
-                        if below is not None and not any(c in below or c in hang_ok for c in roots):
+                        if below is not None and not _anchor_ok(roots):
                             continue
                         if below is not None and any(c in below for c in tips):
                             continue
-                    elif below is not None and not any(c in below or c in hang_ok for c in cs):
+                    elif below is not None and not _anchor_ok(cs):
                         continue
                     if cell_color:
                         exposed = _exposed_color(cs)
@@ -224,7 +249,7 @@ def solve_layer(typed, below, inventory, rng, target_color=None, allow_fallback=
         budget = [max_backtrack]
 
         def supported(cs):
-            return below is None or any(c in below or c in hang_ok for c in cs)
+            return _anchor_ok(cs)
 
         def cands(x, z):
             if should_stop is not None and should_stop():
@@ -237,6 +262,8 @@ def solve_layer(typed, below, inventory, rng, target_color=None, allow_fallback=
             if cell_color:
                 for shape_id in RECT_SHAPES:
                     shape = PART_MAP[shape_id]
+                    if max_area is not None and (shape["w"] * shape["d"]) > max_area:
+                        continue
                     for rot in (False, True):
                         w, d = (shape["d"], shape["w"]) if rot else (shape["w"], shape["d"])
                         cs = [(x + i, z + j) for i in range(w) for j in range(d)]
@@ -301,11 +328,23 @@ def solve_layer(typed, below, inventory, rng, target_color=None, allow_fallback=
 def solve_layer_exact(typed, below, inventory, target_color=None, allow_fallback=False,
                       cell_color=None, node_limit=300_000, deadline=None,
                       below_owners=None, below_components=None, should_stop=None,
-                      hang_ok=None, default_color=None):
-    """用 MRV 精确覆盖铺单层，带库存剪枝、正反斜坡约束与跨缝合并优先排序。"""
+                      hang_ok=None, default_color=None, max_area=None,
+                      min_hang_studs=1):
+    """用 MRV 精确覆盖铺单层，带库存剪枝、正反斜坡约束与跨缝合并优先排序。
+
+    max_area 给定时只允许使用覆盖体素数不超过它的砖（受控细分，与 solve_layer 同源）。
+    """
     if not typed:
         return []
     hang_ok = hang_ok or set()
+    need_hang = 2 if int(min_hang_studs or 1) > 1 else 1
+
+    def _anchor_ok(cs):
+        if below is None:
+            return True
+        if any(c in below for c in cs):
+            return True
+        return sum(1 for c in cs if c in hang_ok) >= need_hang
     cells = frozenset(typed)
     c_order = color_order(target_color, allow_fallback)
 
@@ -317,7 +356,7 @@ def solve_layer_exact(typed, below, inventory, target_color=None, allow_fallback
         return len(comps)
 
     def _supported(cs):
-        return below is None or any(c in below or c in hang_ok for c in cs)
+        return _anchor_ok(cs)
 
     cands_by_cell = {c: [] for c in cells}
     seen = set()
@@ -348,7 +387,7 @@ def solve_layer_exact(typed, below, inventory, target_color=None, allow_fallback
                                 roots = set(root_cells(part, px, pz, False) or [])
                                 tips = cs - roots
                                 if below is not None:
-                                    if not any(c in below or c in hang_ok for c in roots):
+                                    if not _anchor_ok(roots):
                                         continue
                                     if any(c in below for c in tips):
                                         continue
@@ -368,6 +407,8 @@ def solve_layer_exact(typed, below, inventory, target_color=None, allow_fallback
             continue
         for shape_id in RECT_SHAPES:
             shape = PART_MAP[shape_id]
+            if max_area is not None and (shape["w"] * shape["d"]) > max_area:
+                continue
             for rot in (False, True):
                 w, d = (shape["d"], shape["w"]) if rot else (shape["w"], shape["d"])
                 cs = frozenset((x0 + i, z0 + j) for i in range(w) for j in range(d))

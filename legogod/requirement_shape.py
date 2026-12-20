@@ -139,17 +139,20 @@ def splay_status(cells, min_drift=0.5):
     return avg >= float(min_drift), f"外张均值 {avg:.2f} < {min_drift}"
 
 def taper_status(cells, min_length=6, min_elongation=1.5, max_end_ratio=0.85):
-    """收尖/收窄：长轴 >= min_length、细长比 >= min_elongation、两端端面 <= 最大截面×比值。"""
+    """收尖/收窄：长轴 >= min_length，且两端截面 <= 最大截面 × max_end_ratio。
+
+    第四轮度量修正：「收尖」只衡量**两端相对中部是否收窄**（端面/最大截面）。
+    长轴/次轴比属于「比例」，由 scale_shape 按主体形态单独判定（M12 船体
+    15×9 端面 4/36 明显收尖，却因 15/9=1.67<1.8 被误报为未收尖）。
+    min_elongation 保留为兼容参数，不再作为收尖失败条件。
+    """
     if not cells:
         return False, "没有几何体素"
     spans = sorted(((span(cells, ax), i) for i, ax in enumerate("xyz")), reverse=True)
     long_span, long_idx = spans[0]
-    mid_span = spans[1][0]
     errs = []
     if long_span < min_length:
         errs.append(f"长轴跨度 {long_span} < {min_length}")
-    if mid_span <= 0 or long_span / float(mid_span) < float(min_elongation):
-        errs.append(f"长轴/次轴比 {long_span / max(1, mid_span):.2f} < {min_elongation}（不够细长）")
     lo = min(c[long_idx] for c in cells)
     hi = max(c[long_idx] for c in cells)
 
@@ -428,6 +431,14 @@ def _check_one(model, solid, cell_colors, parts, ob):
         ok, detail, ratio = color_ratio_status(target, chars, cell_colors, solid,
                                                     float(params.get("min_ratio", 0.35)))
         return ok, ([] if ok else [detail]), {"ratio": round(ratio, 3), "cells": len(target)}
+    if kind == "radial_spokes":
+        from .radial_metrics import spokes_status
+        _ring_hits, ring_cells = _match(parts, params.get("ring_hints") or [
+            "轮缘", "轮圈", "圆环", "环", "rim", "ring"])
+        ok, spe_errs, spe_metrics = spokes_status(
+            cells, ring_cells, int(params.get("min_count", 4)),
+            float(params.get("min_reach_ratio", 0.5)))
+        return ok, spe_errs, spe_metrics
     return False, [f"未知义务类型 {kind}"], {}
 
 

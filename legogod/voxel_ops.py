@@ -403,6 +403,32 @@ def compile_ops(ops, grid_w, grid_d, n_layers, default_part=None, part_ids=None,
         return [f"必需部位「{pid}」被后续算子完全覆盖/挖空至零体素{hint}"
                 f"——请调整算子顺序或给它保留独立体素"], None
 
+    # 第四轮：防「异部位大面积覆盖吞没」（M18 吊舱 cabin_1 的 34 个写入格有 32 个被
+    # 后续 cabin_2/cabin_8 等算子改写成别的部位，只剩 2 格，门禁侧才报几何不成立）。
+    # 只统计被**其他部位**改写的损失（hollow 挖空属于合法造型，不计入），且要求
+    # 该部位确实写过 ≥4 格、被异部位吞掉超过 72% 才拒绝，留给正常叠放/分区余量
+    # （历史 567 个真实模型中仅 2 个命中该阈值）。
+    written_by, overwritten_by = {}, {}
+    for w in grid.writes:
+        cell, new_p, prev_p = w.get("cell"), w.get("new_part"), w.get("prev_part")
+        if new_p:
+            written_by.setdefault(new_p, set()).add(cell)
+        if prev_p and new_p not in (None, prev_p):
+            overwritten_by.setdefault(prev_p, set()).add(cell)
+    for pid in (required_ids or []):
+        wrote = written_by.get(pid) or set()
+        if len(wrote) < 4:
+            continue
+        lost = overwritten_by.get(pid) or set()
+        if len(lost) / float(len(wrote)) <= 0.72:
+            continue
+        culprits = sorted({str(w.get("op")) for w in grid.writes
+                           if w.get("prev_part") == pid
+                           and w.get("new_part") not in (None, pid)})
+        return [f"必需部位「{pid}」的 {len(wrote)} 个写入格有 {len(lost)} 个被其他部位算子覆盖"
+                f"（仅剩 {len(wrote - lost)} 格）——请调整算子顺序/范围，"
+                f"不要让其他部位吞掉它（肇事算子序号：{', '.join(culprits[:6])}）"], None
+
     global_cnt = Counter(v for y in range(n_layers) for v in grid.colors[y].values() if v)
     global_default = global_cnt.most_common(1)[0][0] if global_cnt else None
     layers, total = [], 0

@@ -7,6 +7,7 @@
 # ============================================================
 from . import draw_budget as dbudget
 from . import first_draw
+from . import scale_detail
 from . import shape_improve
 from . import workflow_ops as wops
 from .agent import validate_design_syntax
@@ -67,6 +68,7 @@ def run_draw_phase(chain, max_redraws, intro=None):
     chain.first_draw_started = True
     parts_txt = "、".join(f"{p['id']}（{p['name']}）" for p in (chain.parts_norm or []))
     guide = shape_improve.guidance_for_draw(chain)
+    scale_guide = scale_detail.draw_guidance(chain)
     base_intro = intro or (
         f"阶段：造型。网格严格 {chain.plan['grid']['w']}×{chain.plan['grid']['d']}、"
         f"恰好 {chain.plan['layers']} 层，逐条落实 {len(chain.plan.get('features') or [])} 条特征。"
@@ -75,6 +77,8 @@ def run_draw_phase(chain, max_redraws, intro=None):
         f"规划里的部位 id 只能用这些：{parts_txt}。")
     if guide:  # 关闭改进开关时不改变旧提示文本
         base_intro += "\n\n" + guide
+    if scale_guide:  # 关闭目标规模开关时不改变旧提示文本
+        base_intro += "\n\n" + scale_guide
     chain.begin_phase("draw", base_intro)
     while True:
         t0 = chain.clock()
@@ -93,13 +97,15 @@ def run_draw_phase(chain, max_redraws, intro=None):
                     first_draw.capture(
                         chain, action=None, outcome="draft", draft=draft,
                         errors=(draft.get("gate_errors") or draft.get("obligation_errors")
+                                or draft.get("scale_errors")
                                 or draft.get("contract_errors") or []),
                         elapsed=0.0, attempt=attempt, signature=sig)
                 chain.emit("info", "draw 纠错预算用尽，候选草稿带门禁/契约记录降级继续"
                            "（使用历史最佳草稿：门禁错误 "
                            f"{len(draft['gate_errors'])} 项、契约违规 "
                            f"{len(draft.get('contract_errors') or [])} 项、需求几何义务未过 "
-                           f"{len(draft.get('obligation_errors') or [])} 项，当前草稿 "
+                           f"{len(draft.get('obligation_errors') or [])} 项、规模未达标 "
+                           f"{len(draft.get('scale_errors') or [])} 项，当前草稿 "
                            f"{len(chain.draft['gate_errors'])} 项）")
                 wops.promote_candidate(
                     chain, draft["model"],
@@ -184,6 +190,20 @@ def run_draw_phase(chain, max_redraws, intro=None):
         chain.layers = [{"module": L["module"][0], "color": L.get("color"),
                          "rows": L["rows"], "colorRows": L.get("colorRows")}
                         for L in model["layers"]]
+        # 二维兼容通道同样要过规模校验：该通道没有草稿修订机制，只能重出完整画稿。
+        scale_violations, _scale_result = scale_detail.evaluate_candidate(
+            chain, model, stage="draw_2d")
+        if scale_violations:
+            msgs = [str(v.get("message") or v.get("kind") or "") for v in scale_violations]
+            chain.record_rejection("scale", msgs[0] if msgs else "目标规模未达标", part_ids=[])
+            chain.failures.append({"kind": "scale", "stage": "draw_2d",
+                                   "errors": [m[:200] for m in msgs[:8]]})
+            text = scale_detail.feedback_text(chain, scale_violations, two_dimensional=True)
+            if text:
+                chain.observe(text)
+            _note_draw_attempt(chain, t0, action=action, outcome="draft",
+                               voxels=model["totalVoxels"])
+            continue
         chain.model = model
         _note_draw_attempt(chain, t0, action=action, outcome="accepted", compiled=True,
                            ops_n=0, voxels=model["totalVoxels"])

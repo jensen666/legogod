@@ -117,11 +117,15 @@ BLIND_PROTOCOL = (
 
 
 def _sha256_file(path):
-    """文件内容 SHA-256（十六进制）。"""
+    """文件内容 SHA-256（十六进制）。
+
+    行尾先归一为 LF 再计算：断言版本标识要跨机器可比，而工作区可能是 CRLF、
+    仓库里是 LF，按原始字节哈希会把纯行尾差异误报成「断言链变了」。
+    """
     digest = hashlib.sha256()
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            digest.update(chunk)
+        data = f.read()
+    digest.update(data.replace(b"\r\n", b"\n"))
     return digest.hexdigest()
 
 
@@ -143,6 +147,7 @@ def compute_assertion_version(kind, root=ROOT):
         "id": f"{kind.lower()}-assert-v1-{aggregate[:12]}",
         "set": kind,
         "algorithm": "sha256",
+        "normalization": "行尾归一为 LF 后按原始字节计算（跨 CRLF/LF 工作区可比）",
         "aggregateRule": "sha256(按固定文件顺序拼接 '<相对路径>:<文件sha256>\\n')",
         "aggregateSha256": aggregate,
         "files": hashes,

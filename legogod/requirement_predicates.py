@@ -82,17 +82,54 @@ def part_cells(part):
     return out
 
 
+def _part_match_strength(part, key):
+    """单个关键词与部位的匹配强度（3=名称以它结尾/完全相等；2=id 命中；1=名称中修饰出现）。
+
+    中文部位名通常是「修饰语 + 中心词」（如「前桅白帆」中心词是帆、「塔腿外张桁架带」
+    中心词是桁架带）。直接子串匹配会把它们误算成桅杆/塔腿，把独立可数件合并成 1 个
+    （M12「3个独立桅杆=1」、M16「4个独立塔腿=3」均为度量误报）。以中心词为准：
+    名称以关键词结尾（或完全相等）才算强命中；名称中仅作为修饰语出现只在没有
+    任何强命中部位时兜底。
+    """
+    k = str(key or "").strip().lower()
+    if not k:
+        return 0
+    pid = str(part.get("id") or "").strip().lower()
+    name = str(part.get("name") or "").strip().lower()
+    if name == k or name.endswith(k):
+        return 3
+    if k.isascii():
+        # ascii token 在 id 中按词边界出现（fore_mast / mast_1 / mast）才算，避免 sail 命中 detail
+        tokens = [t for t in pid.replace("-", "_").split("_") if t]
+        if k == pid or k in tokens or any(t.startswith(k) or t.endswith(k) for t in tokens):
+            return 2
+    if k in name:
+        return 1
+    return 0
+
+
 def match_parts(parts, hints):
-    """按 id/名称关键词（小写包含）命中部位；hints 为空/None 时返回空列表。"""
+    """按 id/名称命中部位；hints 为空/None 时返回空列表。
+
+    中心词优先（见 _part_match_strength）：有强命中（名称以关键词结尾 / id 词元命中）
+    时只返回强命中部位，避免「前桅白帆」「塔腿外张桁架带」这类修饰语命中把主体
+    可数件合并；无强命中时回退到名称子串包含，保证召回。
+    """
     keys = [str(h).strip().lower() for h in (hints or []) if str(h).strip()]
     if not keys:
         return []
-    out = []
-    for part in parts or []:
-        text = (str(part.get("id") or "") + " " + str(part.get("name") or "")).lower()
-        if any(k in text for k in keys):
-            out.append(part)
-    return out
+    plist = [p for p in (parts or []) if isinstance(p, dict)]
+    scored = []
+    for part in plist:
+        score = max((_part_match_strength(part, k) for k in keys), default=0)
+        if score > 0:
+            scored.append((score, part))
+    if not scored:
+        return []
+    top = max(s for s, _ in scored)
+    if top >= 2:
+        return [p for s, p in scored if s >= 2]
+    return [p for _s, p in scored]
 
 
 def bbox(cells):

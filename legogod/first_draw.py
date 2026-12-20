@@ -125,6 +125,8 @@ def outcome(chain, draft, draft_before):
             return "draft", list(draft["gate_errors"])
         if draft.get("obligation_errors"):
             return "draft", list(draft["obligation_errors"])
+        if draft.get("scale_errors"):
+            return "draft", list(draft["scale_errors"])
         if draft.get("contract_errors"):
             return "draft", [str(v.get("message", "")) for v in draft["contract_errors"]]
         return "draft", []

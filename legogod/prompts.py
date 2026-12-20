@@ -1,13 +1,15 @@
 # ============================================================
 # 乐高 Agent 提示词与全局规模上限（由 agent.py 统一导出）
 #
-# 规模上限按存量模型包络填充率统计分位数联动推导：
-#   实测存量模型包络填充率 P95 ≈ 0.72，与网格上限 24×24×14 联动导出
-#   MAX_VOX = 0.72 × (24×24×14) ≈ 5806，取整 5800。
+# 体素上限沿用 14 层时期的存量模型包络填充率标定（P95 ≈ 0.72）：
+#   MAX_VOX = 0.72 × (24×24×14) ≈ 5806，取整 5800；不随层数上限联动放大。
+# 层数上限单独由 layer_limit（LEGOGOD_MAX_LAYERS）控制，2026-12-20 起缺省 32
+# （可用 LEGOGOD_MAX_LAYERS=14 回退旧基线）；MAX_WD / MAX_VOX 不联动放大。
 # ============================================================
 from .parts_library import COLOR_CHAR_TABLE, COLOR_NAMES, SHAPES, STOCK
+from .layer_limit import max_layers as _configured_max_layers
 
-MAX_WD, MAX_LAYERS, MAX_VOX = 24, 14, 5800
+MAX_WD, MAX_LAYERS, MAX_VOX = 24, _configured_max_layers(), 5800
 FIDELITY_PASS = 7  # 高保真模式视觉验收线（overall ≥ 7）
 # 算子修订上限。系统提示词与 workflow 执行读这两个数，避免提示写 4/12、执行按 8/16。
 MAX_REVISE_OPS = 8
@@ -83,6 +85,7 @@ parts 逐条声明用户需求里的部位，不写几何区域：
   `surface` 部位必须全部外露、与同层邻格异色且体积占比 ≤8%，任何内埋格或与邻格同色都会被门禁整条拒绝。
 - 需要可辨识的同色分界/缝线时，用真实几何凹槽、台阶或与宿主异色的窄条标记表达，不能用内埋格凑数。
 - `id` 唯一；`required=true` 的部位必须有非空 `name` 和 `source`，且 `source` 必须在用户需求原文中逐字出现。
+- `name` 要保留需求原文描述该部位的**类别词**（如「四壁」写成「两层墙体」）；不要用「主体 / 整体 / 外壳」这类泛称代替部位类别名——后续要按名字核对部位。
 - 不要输出 `boxes` 或 `coreBoxes`。实际造型的网格和层数必须严格等于规划值。
 
 ## 工作方式（每轮只输出一个严格 JSON）

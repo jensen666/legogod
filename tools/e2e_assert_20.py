@@ -44,6 +44,28 @@ SLOPE_CHARS = set("\\/^vbdpq")
 # 需求达标档冻结容差（Lead 冻结 2026-11-03）：bricks/targetBlocks ≥ 0.5 才算目标块数达标。
 TARGET_RATIO_MIN = 0.5
 
+# 目标块数命中双边区间（2026-12-17 新增）：0.70 ≤ B/N ≤ 1.30。
+# 与上面的 0.5 单边口径并存——历史口径只服务「完整需求通过」等旧指标的可比性，
+# 不能替代本轮双边区间判据；区间命中单独记字段，不并入 requirement_tier.ok。
+TARGET_BAND_LO = 0.70
+TARGET_BAND_HI = 1.30
+
+
+def _target_band(bricks, target):
+    """目标块数双边区间状态：under（偏小）/ hit（命中）/ over（偏大）/ none。"""
+    if not target or bricks is None:
+        return {"ratio": None, "status": "none", "inBand": None,
+                "lo": TARGET_BAND_LO, "hi": TARGET_BAND_HI}
+    ratio = bricks / float(target)
+    if ratio < TARGET_BAND_LO:
+        status = "under"
+    elif ratio > TARGET_BAND_HI:
+        status = "over"
+    else:
+        status = "hit"
+    return {"ratio": round(ratio, 4), "status": status, "inBand": status == "hit",
+            "lo": TARGET_BAND_LO, "hi": TARGET_BAND_HI}
+
 # 当前能力回归档参考（2026-11-02 batch2 基线，只记录不判失败）：
 # 交付体素中位 650、规划预估体素中位 705、体素/零件比中位 7.98（范围 3.90–9.19）。
 BASELINE_VOXELS_MEDIAN = 650
@@ -1090,9 +1112,12 @@ def check_objects(record, model, solution, case, review_fallback=None):
     replay_present = "finalGateReplay" in record
     replay = record.get("finalGateReplay") if replay_present else None
 
+    band = _target_band(bricks, target)
     requirement_tier = {
         "target_blocks": target, "bricks": bricks, "bricks_ratio": target_ratio,
         "target_blocks_ok": (target_ratio >= TARGET_RATIO_MIN) if target_ratio is not None else None,
+        "target_band": band,
+        "target_band_ok": band.get("inBand"),
         "require_parts": {"ok": not require_errors, "errors": require_errors},
         "feature_checks": feature_checks,
         "complexity": complexity,
@@ -1134,6 +1159,10 @@ def check_objects(record, model, solution, case, review_fallback=None):
         "layers": len(model.get("layers") or []),
         "grid": model.get("grid"),
         "pieces": bricks,
+        "target_blocks": target,
+        "bricks_ratio": target_ratio,
+        "target_band": band,
+        "target_band_met": band.get("inBand"),
         "colors": len(set(ctx["colored"].values())),
         "gate_failed": bool(record.get("gateFailed") or record.get("gate_failed")),
         "gate_errors": record.get("gateErrors") or record.get("gate_errors") or [],

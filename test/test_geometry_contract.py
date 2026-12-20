@@ -167,8 +167,13 @@ class CheckDesignUnitTest(unittest.TestCase):
 
 
 class TargetBlocksTest(unittest.TestCase):
-    def test_plan_target_preferred(self):
-        self.assertEqual(gc.target_blocks_for({"targetBlocks": 30}, "目标约 99 块"), 30)
+    def test_desc_target_preferred_over_plan(self):
+        """需求 §三.1：目标以用户原文为准，规划自报数字不得覆盖原文。"""
+        self.assertEqual(gc.target_blocks_for({"targetBlocks": 30}, "目标约 99 块"), 99)
+
+    def test_plan_target_not_used_without_desc_target(self):
+        """原文没有目标 → 没有目标（不得用模型自报数字兜底）。"""
+        self.assertIsNone(gc.target_blocks_for({"targetBlocks": 30}, "一座城堡"))
 
     def test_desc_fallback(self):
         self.assertEqual(gc.target_blocks_for({}, "一座城堡，目标约 45 块积木"), 45)

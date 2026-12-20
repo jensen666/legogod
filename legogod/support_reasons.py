@@ -67,12 +67,20 @@ def _floating_components(typed, support_ok, above):
     return floating
 
 
-def find_unsupported_coded(typed, below_typed, cell_color=None, above=None):
+def find_unsupported_coded(typed, below_typed, cell_color=None, above=None,
+                           below_solid=None):
     """带原因码的 find_unsupported：返回 [UnsupportedCell(x, z, reason, code), ...]。
 
     反斜坡奇数段→inverted_slope_pair；斜坡根部无承托→slope_root_support；
     反斜坡尖端下方有凸点→slope_tip_interference；普通砖块无支撑且上方无可吊挂时，
     同层整段浮动→ground_reachability，仅颜色碎片冲突→color_fragment，其余→brick_support。
+
+    2026-12-19 第四轮口径统一：求解器 tiler_layer 允许「当前格正下方无实体、
+    正上方有实体」的格作为跨层吊挂锚点（hang_ok）；预检旧实现只认下方承托，
+    把 M04 56/121、M13 r001 16/16、M17 r001 10/14、M16 r001 12/19 等可吊挂格
+    误报为无支撑。这里用与实际求解器相同的条件（c in above 且 c 不在下方实体格中）
+    参与普通砖候选、正斜坡 run 与反斜坡根部的锚点判定；below_solid 给定时用它
+    判断「下方是否已有实体」，未给定时退回 below_typed 的键集。
     """
     bad = []
     inv_runs_done = set()
@@ -93,6 +101,11 @@ def find_unsupported_coded(typed, below_typed, cell_color=None, above=None):
     if below_typed is None:
         return bad
 
+    solid_below = set(below_solid) if below_solid is not None else set(below_typed)
+
+    def hang_ok(c):
+        return bool(above) and c in above and c not in solid_below
+
     def support_ok(c):
         ch_b = below_typed.get(c)
         return ch_b is not None and can_support_above(ch_b, below_typed, c[0], c[1])
@@ -111,7 +124,8 @@ def find_unsupported_coded(typed, below_typed, cell_color=None, above=None):
             inv_checked.add(key)
             for k in range(0, len(run), 2):
                 a, b = run[k], run[k + 1]
-                a_ok, b_ok = support_ok(a), support_ok(b)
+                a_ok = support_ok(a) or hang_ok(a)
+                b_ok = support_ok(b) or hang_ok(b)
                 if (a_ok and not stud_below(b)) or (b_ok and not stud_below(a)):
                     continue
                 c_bad = a if not a_ok else b
@@ -125,14 +139,14 @@ def find_unsupported_coded(typed, below_typed, cell_color=None, above=None):
             continue
         if ch in SLOPE_CHARS:
             run = slope_run(typed, x, z, ch)
-            if any(support_ok(c) for c in run):
+            if any(support_ok(c) or hang_ok(c) for c in run):
                 continue
             bad.append(UnsupportedCell(
                 x, z,
                 "斜坡段下方没有可承托面（多格正斜坡至少要有一端压在下方凸点上，坡尖才允许出檐）",
                 REASON_SLOPE_ROOT))
             continue
-        if above and (x, z) in above:
+        if hang_ok((x, z)):
             continue  # 允许上方跨接砖吊挂（物理校核在统一校验层执行）
         ok, supported_geom, color_conflict = False, False, False
         for w, d in BRICK_SIZES:
@@ -142,7 +156,7 @@ def find_unsupported_coded(typed, below_typed, cell_color=None, above=None):
                     cells = [(x0 + i, z0 + j) for i in range(w) for j in range(d)]
                     if not all(typed.get(cell) == SOLID_CHAR for cell in cells):
                         continue
-                    if not any(support_ok(cell) for cell in cells):
+                    if not any(support_ok(cell) or hang_ok(cell) for cell in cells):
                         continue
                     supported_geom = True
                     if cell_color:
