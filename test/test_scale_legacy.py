@@ -42,6 +42,7 @@ PLAN_TOWER = {"thought": "", "action": "plan_design", "args": {
     "features": ["塔身"], "structure": "塔楼",
     "grid": {"w": 6, "d": 6}, "layers": 6,
     "targetBlocks": 30, "estimatedVoxels": 120, "estimatedParts": 30,
+    "subject": {"shape": "compact", "mainParts": ["tower"], "attachments": []},
     "parts": [
         {"id": "tower", "name": "塔身", "required": True, "source": "塔身完整"},
     ],

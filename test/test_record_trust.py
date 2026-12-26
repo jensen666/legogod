@@ -484,7 +484,7 @@ class Class2WindowCellsTest(IsolatedArtifactsTest):
 
 
 class QuotaWiringTest(unittest.TestCase):
-    """F.1 接线：class1/class2 修订额度走 draw_budget.quota_limit，请求数按真实 HTTP 计数。"""
+    """固定修订额度，请求数按真实 HTTP 计数。"""
 
     def _capture_budgets(self, cls, env, counts=None):
         chain = workflow._Chain("一座测试高塔", mode="fast")
@@ -509,11 +509,10 @@ class QuotaWiringTest(unittest.TestCase):
         self.assertEqual(captured["budgets"]["visual"], 2)
         self.assertEqual(chain.quota_limits["class1"], 2)
 
-    def test_cross_mode_extends_after_other_class_accepted(self):
-        """cross：另一类已接受 1 次 → 本类上限 +1（只放宽已接受次数）。"""
+    def test_retired_cross_setting_cannot_increase_requests(self):
         captured, chain = self._capture_budgets("class1", "cross", {"revise_class2": 1})
-        self.assertEqual(captured["budgets"]["class1"], 3)
-        self.assertEqual(chain.quota_limits["class1"], 3)
+        self.assertEqual(captured["budgets"]["class1"], 2)
+        self.assertEqual(chain.quota_limits["class1"], 2)
 
     def test_cross_mode_without_other_accepted_stays_base(self):
         captured, chain = self._capture_budgets("class2", "cross")

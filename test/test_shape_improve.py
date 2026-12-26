@@ -172,6 +172,7 @@ DESC_TOWER = "一座灰色小塔楼，正面门洞贯通，目标约 15 块积�
 PLAN_TOWER = {"thought": "", "action": "plan_design", "args": {
     "features": ["塔楼", "门洞贯通"], "structure": "空心塔楼", "grid": {"w": 6, "d": 6},
     "layers": 3, "targetBlocks": 15, "estimatedVoxels": 80, "estimatedParts": 10,
+    "subject": {"shape": "compact", "mainParts": ["tower"], "attachments": []},
     "parts": [{"id": "tower", "name": "塔楼", "required": True, "source": "小塔楼"}],
 }}
 TOWER_SOLID_OPS = [{"op": "box", "x": 0, "y": 0, "z": 0, "w": 6, "d": 6, "h": 3,

@@ -40,6 +40,11 @@ class KwOnlyCallSiteTest(unittest.TestCase):
             "以下调用点把位置实参传给 keyword-only 形参（运行期必抛 TypeError）：\n%s"
             % "\n".join("%s:%s %s %s" % p for p in problems))
 
+    def test_variadic_args_do_not_bind_keyword_only_parameters(self):
+        tree = ast.parse("def recipe(name, *boxes, root=False): pass\n"
+                         "def fixed(name, *, root=False): pass\n")
+        self.assertEqual(kw._funcs_with_kwonly(tree), {"fixed": [(1, {"root"}, 2)]})
+
     def test_scale_feedback_call_site_uses_keyword(self):
         """规模反馈的调用点必须用关键字传 base_revision。"""
         with open(WORKFLOW_OPS, encoding="utf-8") as fh:

@@ -43,7 +43,8 @@ def _funcs_with_kwonly(tree):
         args = node.args
         n_pos = len(args.posonlyargs) + len(args.args)
         kwonly = [a.arg for a in args.kwonlyargs]
-        if kwonly:
+        # *args accepts extra positional arguments without binding keyword-only parameters.
+        if kwonly and args.vararg is None:
             out.setdefault(node.name, []).append((n_pos, set(kwonly), node.lineno))
     return out
 
@@ -82,7 +83,7 @@ def scan(pkg_dir=None, verbose=False):
                 continue
             for max_pos, kwonly, def_line in local.get(func.id, []):
                 if len(node.args) > max_pos:
-                    problems.append((rel, node.lineno,
+                    problems.append((rel, node.lineno, "positional_overflow",
                                      "%s() 位置实参 %d > 可接受 %d（keyword-only: %s）"
                                      % (func.id, len(node.args), max_pos,
                                         ", ".join(sorted(kwonly)))))
@@ -100,7 +101,7 @@ def scan(pkg_dir=None, verbose=False):
                         for max_pos, kwonly, def_line in (
                                 _funcs_with_kwonly(other).get(orig_name, [])):
                             if len(node.args) > max_pos:
-                                problems.append((rel, node.lineno,
+                                problems.append((rel, node.lineno, "positional_overflow",
                                                  "%s() 位置实参 %d > 可接受 %d"
                                                  "（keyword-only: %s）"
                                                  % (func.id, len(node.args), max_pos,

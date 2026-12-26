@@ -10,12 +10,10 @@
 from collections import Counter
 import json
 import re
-import time
 
 from . import design_contract as dc
 from . import draw_budget as dbudget
 from . import gate_replay
-from . import geometry_contract as gc
 from . import part_binding as pb
 from . import part_gate
 from . import revision_policy as rp
@@ -25,40 +23,6 @@ from . import voxel_ops as vo
 from .agent import MAX_REVISE_COLOR_OPS, MAX_REVISE_OPS, validate_design_syntax
 
 DRAFT_BASE_REVISION = "r000"   # 草稿基线：尚未成为正式版本的候选稿
-
-
-def _run_contract(chain, model):
-    """几何契约检查入口（开关关闭时返回空，不改行为；结果落 chain.contract_checks）。
-
-    对测试用的最小 fake chain 兼容：plan/desc/clock/contract_checks 都走 getattr 缺省。
-    """
-    if not gc.contract_enabled():
-        return []
-    clock = getattr(chain, "clock", None) or time.monotonic
-    started = clock()
-    target = gc.target_blocks_for(getattr(chain, "plan", None), getattr(chain, "desc", None))
-    violations = gc.check_design(model, target_blocks=target)
-    checks = getattr(chain, "contract_checks", None)
-    if checks is not None:
-        checks.append(gc.contract_check_record(chain, violations, model, target, started))
-    return [v for v in violations if v.get("kind") != "contract_error"]
-
-
-def _reject_by_contract(chain, args, bundle, violations):
-    """契约违规的统一打回：存草稿（门禁干净、契约未过）+ 数值反馈，不晋升、不计修订。"""
-    msgs = [v.get("message", "") for v in violations]
-    chain.record_rejection("contract", msgs[0], part_ids=[])
-    chain.failures.append({"kind": "contract", "stage": "draw_contract",
-                           "errors": [m[:200] for m in msgs[:8]]})
-    _draft_contract_feedback(chain, save_draw_draft(chain, args, bundle, contract_errors=violations))
-    return False
-
-
-def _draft_contract_feedback(chain, draft):
-    """契约打回的反馈（文本构造在 geometry_contract，与门禁反馈风格同源）。"""
-    chain.observe(gc.rejection_text(draft.get("contract_errors") or [], DRAFT_BASE_REVISION))
-
-
 
 
 # Schema 校验单源在 workflow_schema；此处重导出保持既有导入面与测试兼容。
@@ -152,16 +116,13 @@ def validate_ops_candidate(chain, ops, *, name, slug, features, notes, default_p
                              "bad_part_ids": bad_ids}
 
 
-def save_draw_draft(chain, args, bundle, contract_errors=None, obligation_errors=None,
+def save_draw_draft(chain, args, bundle, obligation_errors=None,
                     obligation_result=None, scale_errors=None):
-    """把编译通过但门禁/契约/需求几何义务/规模未过的候选保存为内存草稿（不晋升正式版本）。
+    """把编译通过但门禁/需求几何义务/规模未过的候选保存为内存草稿（不晋升正式版本）。
 
     历史最佳草稿按冻结的结构化排序键选择（gate_replay.rank_key_gate：先受影响部位数、
     再错误格总数、再严重度；平手保留先出现的，稳定）；需求几何义务失败的草稿按失败条数
     排序（越少越优先，仍保持 4 元组契约），便于预算耗尽时取更优候选。
-    contract_errors 非空表示门禁干净但几何契约未过；obligation_errors 非空表示门禁/契约
-    干净但核心需求几何义务未过（签名前缀 shape:）；scale_errors 非空表示门禁/契约/义务
-    干净但目标规模的体量预算未过（签名前缀 scale:）。
     """
     obls = []
     for v in (obligation_errors or []):
@@ -180,9 +141,6 @@ def save_draw_draft(chain, args, bundle, contract_errors=None, obligation_errors
     if bundle["gate_errs"]:
         signature = "gate:" + dbudget.fingerprint("gate", bundle["gate_errs"],
                                                   bundle["bad_part_ids"])["digest"]
-    elif contract_errors:
-        signature = "contract:" + dbudget.fingerprint(
-            "contract", [v.get("message", "") for v in contract_errors])["digest"]
     elif obls:
         signature = "shape:" + dbudget.fingerprint(
             "shape", [v["message"] for v in obls])["digest"]
@@ -194,11 +152,9 @@ def save_draw_draft(chain, args, bundle, contract_errors=None, obligation_errors
     rank = gate_replay.rank_key_gate(
         bundle["gate_errs"], bundle["gate_cells"],
         gate_replay.cells_part_map(bundle["bound"]["parts"]))
-    if obls and not bundle["gate_errs"] and not contract_errors:
-        # 门禁/契约干净但义务失败：按失败义务条数排序，避免预算耗尽时选到更差草稿
+    if obls and not bundle["gate_errs"]:
         rank = (0, len(obls), 0, ())
-    elif scals and not bundle["gate_errs"] and not contract_errors and not obls:
-        # 门禁/契约/义务干净但体量未达标：按违规条数排序（越少越优先）
+    elif scals and not bundle["gate_errs"]:
         rank = (0, len(scals), 0, ())
     chain.draft = {
         "args": args, "ops": bundle["ops"], "model": bundle["model"],
@@ -207,7 +163,6 @@ def save_draw_draft(chain, args, bundle, contract_errors=None, obligation_errors
             chain.parts_norm[0]["id"] if chain.parts_norm else None),
         "gate_errors": list(bundle["gate_errs"]), "gate_cells": list(bundle["gate_cells"]),
         "bad_part_ids": bundle["bad_part_ids"],
-        "contract_errors": [dict(v) for v in (contract_errors or [])],
         "obligation_errors": obls,
         "obligation_result": obligation_result,
         "scale_errors": scals,
@@ -302,7 +257,7 @@ def accept_design3(chain, args, max_redraws):
         return False
     # 需求几何义务检查先执行并留证（需求 §4.5 M05：门禁先失败时，门洞/垛口等
     # 关键部位的检查证据也必须留下，否则无法判断「支撑修订后的门洞、垛口」是否达标）。
-    # 拒绝顺序仍以门禁/契约为先，不改变既有打回语义。
+    # 拒绝顺序仍以门禁为先。
     shape_result, shape_failed = shape_improve.evaluate_candidate(
         chain, bundle["model"], bundle["assign"], bundle["bound"]["parts"], stage="draw")
     if bundle["gate_errs"]:
@@ -311,9 +266,6 @@ def accept_design3(chain, args, max_redraws):
                                "errors": [e[:200] for e in bundle["gate_errs"][:8]]})
         _draft_gate_feedback(chain, save_draw_draft(chain, args, bundle), max_redraws)
         return False
-    contract_violations = _run_contract(chain, bundle["model"])
-    if contract_violations:
-        return _reject_by_contract(chain, args, bundle, contract_violations)
     if shape_failed:
         msgs = _shape_error_messages(shape_failed)
         chain.record_rejection("shape", msgs[0] if msgs else "需求几何义务未通过",
@@ -411,9 +363,6 @@ def apply_draft_revision(chain, patch):
                                "errors": [e[:200] for e in bundle["gate_errs"][:8]]})
         _draft_gate_feedback(chain, save_draw_draft(chain, draft["args"], bundle))
         return False
-    contract_violations = _run_contract(chain, bundle["model"])
-    if contract_violations:
-        return _reject_by_contract(chain, draft["args"], bundle, contract_violations)
     before_result = shape_improve._check(chain, draft["model"], draft["assign"],
                                          draft["parts_norm"])
     shape_result, shape_failed = shape_improve.evaluate_candidate(
@@ -509,16 +458,6 @@ def apply_ops_revision(chain, patch, max_geo_ops, max_color_ops):
         if reason:
             gate_replay.reject_gate_regression(chain, reason)
             return False
-
-    # 几何契约回归拦截：基线干净而修订引入违规时打回（基线已违规的降级流不拦，避免死锁）。
-    contract_violations = _run_contract(chain, bundle["model"])
-    if contract_violations and not _run_contract(chain, chain.model):
-        msgs = [v.get("message", "") for v in contract_violations]
-        chain.record_protocol_error("contract", msgs[0])
-        chain.observe("算子修订违反几何契约（上一有效版本未变，不计修订次数）：\n- "
-                      + "\n- ".join(msgs[:4])
-                      + "\n请修正相关算子后重新提交（其余算子原样保留）。")
-        return False
 
     # 需求特征保留：已通过的需求几何义务不得在修订后退化（防视觉/结构修订抹掉关键特征）。
     regressions, _before_result, after_result = shape_improve.revision_regression(

@@ -456,30 +456,15 @@ def gate_degraded_baseline(chain):
 
 def quota_fields(chain):
     """F.1 额度记录 (mode, {class1/class2: limit/accepted/requests})：requests 用真实 HTTP 计数。"""
-    from . import draw_budget as dbudget
+    from .workflow import MAX_REVISE_CLASS1, MAX_REVISE_CLASS2
     counts = getattr(chain, "counts", None) or {}
     requests = getattr(chain, "quota_requests", None) or {}
-    limits = dict(getattr(chain, "quota_limits", None) or {})
-    mode = None
-    try:
-        state = dbudget.quota_state(chain)
-    except Exception:  # noqa: BLE001 - 记录不得影响任务结果
-        state = None
-    if isinstance(state, dict):
-        mode = state.get("mode")
-        for cls in _QUOTA_CLASSES:
-            item = state.get(cls) if isinstance(state.get(cls), dict) else {}
-            limits[cls] = limits.get(cls) or item.get("limit") or 0
-    if mode not in ("cross", "off", "fixed"):
-        mode_fn = getattr(dbudget, "dynamic_quota_mode", None)
-        try:
-            mode = mode_fn() if callable(mode_fn) else "off"
-        except Exception:  # noqa: BLE001
-            mode = "off"
+    limits = {"class1": MAX_REVISE_CLASS1, "class2": MAX_REVISE_CLASS2}
+    limits.update(getattr(chain, "quota_limits", None) or {})
     quota = {cls: {"limit": int(limits.get(cls) or 0),
                    "accepted": int(counts.get(f"revise_{cls}", 0) or 0),
                    "requests": int(requests.get(cls, 0) or 0)} for cls in _QUOTA_CLASSES}
-    return quota, ("cross" if mode == "cross" else "fixed")
+    return quota, "fixed"
 
 
 def structural_candidate_record(chain):

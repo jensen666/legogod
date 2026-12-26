@@ -62,7 +62,7 @@ def main(argv=None):
             desc = input("描述不能为空，请再输入 > ").strip()
 
     print()
-    result = _run_cancelable(desc, interactive=not args.yes,
+    result = _run_cancelable(desc, interactive=not (args.yes or (args.desc and not args.fidelity)),
                              mode="fidelity" if args.fidelity else "fast",
                              log=lambda kind, text, meta=None: print(f"[{kind}] {text}"))
 

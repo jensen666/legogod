@@ -585,7 +585,7 @@ def build_run_record(chain, result, desc, mode, deadline_s, artifacts_dir, subpr
         "failures": list(chain.failures), "protocolErrors": list(chain.protocol_errors),
         "lastRejection": chain.last_rejection, "rejections": chain.rejections[-12:],
         "drawAttempts": chain.draw_attempts,
-        "contractChecks": list(getattr(chain, "contract_checks", None) or []),
+        "contractChecks": [],  # Preserve the historical run schema.
         "dynamicDrawRequest": chain.draw_dynamic,
         "timeline": chain.timeline, "revision": chain.revision,
         "reviewFlag": chain.review_flag,
@@ -612,21 +612,20 @@ def build_run_record(chain, result, desc, mode, deadline_s, artifacts_dir, subpr
     if snap is not None:
         record["structureSnapshot"] = snap
     if draft is not None and not result.get("ok", False):
-        # 失败候选稿只保留诊断哈希与门禁/契约错误，不伪装成正式有效版本
+        # 失败候选稿只保留诊断哈希与门禁错误，不伪装成正式有效版本
         record["draftDiagnostic"] = {
             "opCount": len(draft["ops"]),
             "opsHash": model_hash({"ops": draft["ops"]}),
             "modelHash": model_hash(draft["model"]),
             "gateErrors": [e[:200] for e in draft["gate_errors"][:8]],
-            "contractErrors": [str(v.get("message", ""))[:200]
-                               for v in (draft.get("contract_errors") or [])[:8]],
+            "contractErrors": [],
         }
         if best is not None and best is not draft:
             record["bestDraftDiagnostic"] = {
                 "opCount": len(best["ops"]),
                 "opsHash": model_hash({"ops": best["ops"]}),
                 "gateErrorCount": len(best["gate_errors"]),
-                "contractErrorCount": len(best.get("contract_errors") or []),
+                "contractErrorCount": 0,
             }
     set_hits, key_hits = [], []
     record = to_jsonable(record, set_hits, key_hits)

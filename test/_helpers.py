@@ -94,9 +94,13 @@ def real_solve(model, layers, **kw):
 
 
 class IsolatedArtifactsTest(unittest.TestCase):
-    """把产物与运行记录隔离到临时目录，不污染真实 artifacts/。"""
+    """隔离常规规划链的脚本回放；部件入口与自动回退另见 test_component_engine。"""
 
     def setUp(self):
+        # The recorded scripts start at plan_design, after the component attempt.
+        planner = mock.patch("legogod.component_engine.attempt", return_value=None)
+        planner.start()
+        self.addCleanup(planner.stop)
         self.tmp = tempfile.mkdtemp(prefix="legogod-test-")
         self.viz_tmp = tempfile.mkdtemp(prefix="legogod-test-viz-")
         patcher_a = mock.patch.object(workflow, "ARTIFACTS_DIR", self.tmp)

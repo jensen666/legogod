@@ -392,7 +392,7 @@ def _target_blocks_for(chain):
     """目标块数 N（仅在目标规模开关开启时参与求解择优；失败返回 None）。"""
     try:
         from . import scale_detail
-        if not scale_detail.enabled():
+        if not scale_detail.enabled(chain):
             return None
         return scale_detail.target_blocks_for(chain)
     except Exception:  # noqa: BLE001 - 目标解析失败不得影响候选求解
@@ -461,7 +461,7 @@ def _scale_violations(chain, model, parts=None, assignment=None):
     """
     try:
         from . import scale_detail
-        if not scale_detail.enabled():
+        if not scale_detail.enabled(chain):
             return [], False
         violations, _result = scale_detail.evaluate_candidate(
             chain, model, stage="structure_candidate", parts=parts,

@@ -11,6 +11,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -99,9 +100,9 @@ class ScaleWorkflowTest(IsolatedArtifactsTest):
 
     # ---------------- 开关关闭：旧行为不变 ----------------
 
+    @mock.patch.dict(os.environ, LEGOGOD_SCALE_DETAIL="off")
     def test_disabled_plan_is_not_rejected_for_scale(self):
         """开关关闭：网格/体量与目标不自洽也照旧接受（规划阶段不打回、不重规划）。"""
-        os.environ.pop("LEGOGOD_SCALE_DETAIL", None)
         script = Script(resp(PLAN_TOO_SMALL), resp(SAVE_THIN))
         self._run(script)
         # 第 2 次模型调用已经是画稿阶段（说明第 1 次规划被直接接受）
@@ -109,9 +110,9 @@ class ScaleWorkflowTest(IsolatedArtifactsTest):
         self.assertIn("阶段：造型", script.snapshots[1][-1])
         self.assertNotIn("容量", script.snapshots[1][-1])
 
+    @mock.patch.dict(os.environ, LEGOGOD_SCALE_DETAIL="off")
     def test_disabled_no_scale_failure_is_recorded(self):
         """开关关闭：运行记录里没有规模失败项（与旧版一致）。"""
-        os.environ.pop("LEGOGOD_SCALE_DETAIL", None)
         script = Script(resp(PLAN_TOO_SMALL), resp(SAVE_TINY))
         result = self._run(script)
         self.assertFalse(any(f.get("kind") == "scale" for f in (result.get("failures") or [])))
@@ -207,9 +208,9 @@ class ScaleWorkflowTest(IsolatedArtifactsTest):
 
     def test_enabled_does_not_change_mode_or_retry_rules(self):
         """开关开启不改变模式与重试规则：同一脚本的模型调用次数与关闭时一致。"""
-        os.environ.pop("LEGOGOD_SCALE_DETAIL", None)
         off = Script(resp(PLAN_OK), resp(SAVE_BIG))
-        self._run(off)
+        with mock.patch.dict(os.environ, LEGOGOD_SCALE_DETAIL="off"):
+            self._run(off)
         off_calls = len(off.calls)
         os.environ["LEGOGOD_SCALE_DETAIL"] = "1"
         try:

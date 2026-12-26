@@ -11,7 +11,16 @@
 #   - frozen_core_cells / parts_binding_errors：主链冻结与最终自洽检查。
 # 补丁策略与修订上下文在 design_contract.py（本模块只依赖它的常量与格子工具）。
 # ============================================================
-from .design_contract import PART_KEYS, _cell3, model_dims, solid_cells_of
+from .design_contract import PART_KEYS, _cell3, cells_to_lists, model_dims, solid_cells_of
+
+
+def model_parts(parts):
+    """Project bound geometry into the persisted model schema."""
+    return [{
+        "id": p["id"], "name": p["name"], "required": p["required"], "source": p["source"],
+        "role": p.get("role") or "solid", "voxels": len(p["cells"]),
+        "boxes": p["boxes"], "coreCells": cells_to_lists(p["core_cells"], cap=10000),
+    } for p in parts]
 
 
 def parse_part_labels(labels, parts_norm, model):

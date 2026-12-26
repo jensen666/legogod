@@ -14,12 +14,8 @@ from .agent import validate_design_syntax
 
 
 def _note_draw_attempt(chain, t0, *, action, outcome, compiled=False, ops_n=0, voxels=0,
-                       gate_n=0, failed_parts=(), invalid_ops=(), signature=None,
-                       contract_n=None):
-    """记录一次 draw 实际请求的尝试结果（算子数/编译结果/门禁错误数/耗时，可观测性）。
-
-    contract_n 是候选稿的几何契约违规数（None=旧口径，不写键；动态预算据此判实质进展）。
-    """
+                       gate_n=0, failed_parts=(), invalid_ops=(), signature=None):
+    """记录一次 draw 实际请求的尝试结果。"""
     entry = {
         "attempt": len(chain.draw_attempts) + 1,
         "request": chain.phase_requests, "action": action, "outcome": outcome,
@@ -31,19 +27,16 @@ def _note_draw_attempt(chain, t0, *, action, outcome, compiled=False, ops_n=0, v
         "invalidOps": sorted(set(invalid_ops), key=str)[:12],
         "signature": signature,
     }
-    if contract_n is not None:
-        entry["contractErrorCount"] = max(0, int(contract_n))
     chain.draw_attempts.append(entry)
 
 
 def _note_candidate_attempt(chain, t0, action, outcome, draft_before):
-    """按「草稿是否更新为最新候选」记录一次候选尝试（编译失败/门禁失败/契约失败/接受）。"""
+    """按「草稿是否更新为最新候选」记录一次候选尝试。"""
     draft = chain.draft
     if draft is not None and draft is not draft_before:
         _note_draw_attempt(chain, t0, action=action, outcome=outcome, compiled=True,
                            ops_n=len(draft["ops"]), voxels=draft["model"].get("totalVoxels", 0),
                            gate_n=len(draft["gate_errors"]), failed_parts=draft["bad_part_ids"],
-                           contract_n=len(draft.get("contract_errors") or []),
                            signature=draft["signature"])
         return
     fp = getattr(chain, "last_compile_reject", None)
@@ -97,13 +90,11 @@ def run_draw_phase(chain, max_redraws, intro=None):
                     first_draw.capture(
                         chain, action=None, outcome="draft", draft=draft,
                         errors=(draft.get("gate_errors") or draft.get("obligation_errors")
-                                or draft.get("scale_errors")
-                                or draft.get("contract_errors") or []),
+                                or draft.get("scale_errors") or []),
                         elapsed=0.0, attempt=attempt, signature=sig)
-                chain.emit("info", "draw 纠错预算用尽，候选草稿带门禁/契约记录降级继续"
+                chain.emit("info", "draw 纠错预算用尽，候选草稿带检查记录降级继续"
                            "（使用历史最佳草稿：门禁错误 "
-                           f"{len(draft['gate_errors'])} 项、契约违规 "
-                           f"{len(draft.get('contract_errors') or [])} 项、需求几何义务未过 "
+                           f"{len(draft['gate_errors'])} 项、需求几何义务未过 "
                            f"{len(draft.get('obligation_errors') or [])} 项、规模未达标 "
                            f"{len(draft.get('scale_errors') or [])} 项，当前草稿 "
                            f"{len(chain.draft['gate_errors'])} 项）")
@@ -128,8 +119,7 @@ def run_draw_phase(chain, max_redraws, intro=None):
         if action == "revise_ops":
             if wops.apply_draft_revision(chain, args):
                 _note_draw_attempt(chain, t0, action=action, outcome="accepted", compiled=True,
-                                   ops_n=len(chain.ops or []), voxels=chain.model.get("totalVoxels", 0),
-                                   contract_n=0)
+                                   ops_n=len(chain.ops or []), voxels=chain.model.get("totalVoxels", 0))
                 attempt, sig = first_draw.attempt_meta(chain)
                 first_draw.capture(chain, action=action, outcome="accepted",
                                     elapsed=chain.clock() - t0, attempt=attempt, signature=sig)
@@ -158,8 +148,7 @@ def run_draw_phase(chain, max_redraws, intro=None):
                 chain.redraws += 1
             if wops.accept_design3(chain, args, max_redraws):
                 _note_draw_attempt(chain, t0, action=action, outcome="accepted", compiled=True,
-                                   ops_n=len(chain.ops or []), voxels=chain.model.get("totalVoxels", 0),
-                                   contract_n=0)
+                                   ops_n=len(chain.ops or []), voxels=chain.model.get("totalVoxels", 0))
                 attempt, sig = first_draw.attempt_meta(chain)
                 first_draw.capture(chain, action=action, outcome="accepted",
                                     elapsed=chain.clock() - t0, attempt=attempt, signature=sig)

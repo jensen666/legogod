@@ -90,6 +90,8 @@ def _service_env(args, routes):
     scale = (getattr(args, "scale_detail", None) or "").strip().lower()
     if scale in ("on", "1", "true", "yes"):
         env[ENV_SCALE_DETAIL] = "1"
+    elif scale == "off":
+        env[ENV_SCALE_DETAIL] = "0"
     else:
         env.pop(ENV_SCALE_DETAIL, None)
     if (getattr(args, "record_usage", None) or False):
@@ -220,7 +222,7 @@ def environment_snapshot(args, started_at, routes=None, started_service=True):
         model_file = f"(配置读取失败：{exc})"
     # 本轮请求的目标规模开关取值（注入值）；服务端实际生效值由逐题证据回填。
     scale_requested = str(getattr(args, "scale_detail", "") or "").strip().lower() in (
-        "on", "1", "true", "yes")
+        "on", "1", "true", "yes", "off")
     snap = {
         "label": args.label,
         "startedAt": started_at,
@@ -288,12 +290,10 @@ def environment_snapshot(args, started_at, routes=None, started_service=True):
                    "source": "--budget" if getattr(args, "budget", None) is not None else None,
                    "note": "单题费用上限；未提供时为未知，不按零成本比较"},
         # 单变量实验的环境开关（值空表示未设置，使用默认行为）
-        # 2026-11-14 几何契约 A/B：LEGOGOD_GEOMETRY_CONTRACT 是唯一实验变量，必须逐轮留证。
         "experimentEnv": {name: os.environ.get(name)
                           for name in ("LEGOGOD_SHAPE_IMPROVE",
-                                       "LEGOGOD_CHAIN_ORDER", "LEGOGOD_DYNAMIC_QUOTA",
+                                       "LEGOGOD_CHAIN_ORDER",
                                        "LEGOGOD_STRUCT_CANDIDATES", "LEGOGOD_DYNAMIC_DRAW_BUDGET",
-                                       "LEGOGOD_GEOMETRY_CONTRACT",
                                        ENV_SCALE_DETAIL, ENV_RECORD_USAGE,
                                        ENV_MAX_LAYERS,
                                        ENV_SHAPE_EXPERIMENT, "LEGOGOD_SHAPE_ROUTE",
@@ -576,9 +576,8 @@ def main(argv=None):
                          "--routes 时自动开启")
     ap.add_argument("--budget", type=float, default=None,
                     help="单题费用上限（记录到 environment.json；不自动拦截）")
-    ap.add_argument("--scale-detail", choices=("on", "off"), default="off",
-                    help="目标规模功能开关（LEGOGOD_SCALE_DETAIL）：on=本轮启用新功能，"
-                         "off=旧版对照（默认关闭，保证单变量对照）")
+    ap.add_argument("--scale-detail", choices=("on", "off"),
+                    help="对照跑批强制启用或关闭目标规模规划，不传则按生产策略自动选择")
     ap.add_argument("--max-layers", type=int, default=None,
                     help=f"层数上限（LEGOGOD_MAX_LAYERS，2..32；当前默认 "
                          f"{layer_limit.DEFAULT_MAX_LAYERS}）：如 14=旧基线回退；"

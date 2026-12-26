@@ -5,11 +5,6 @@
 # 阈值由冻结样本集分布标定（tools/calibrate_draw_budget.py；样本快照
 # test/fixtures/draw_budget_samples.json，124 个带部位契约的存量模型，P90 分位），
 # 不按物体名称或品类设置特例。高保真只是其中一个投票条件，不自动放大其他阶段预算。
-#
-# 动态额度：
-# 默认 LEGOGOD_DYNAMIC_QUOTA=off（固定额度，行为与旧版一致）；显式 cross 时才启用
-# class1/class2 交叉 +1（另一类已接受修订 ≥1 时本类额度 base+1），只放宽已接受修订次数，
-# 不改变单阶段请求槽位、墙钟与取消语义。
 # ============================================================
 import hashlib
 import json
@@ -35,19 +30,6 @@ ENV_DYNAMIC_DRAW = "LEGOGOD_DYNAMIC_DRAW_BUDGET"
 # 关闭值（与其它开关语义一致，避免 =off 反而开启的误用）
 _DISABLED_VALUES = ("off", "0", "false", "no")
 
-# ---------------- 动态额度：class1/class2 交叉 +1 ----------------
-# 冻结：默认 off（固定额度），只有显式 LEGOGOD_DYNAMIC_QUOTA=cross 才启用交叉 +1。
-ENV_DYNAMIC_QUOTA = "LEGOGOD_DYNAMIC_QUOTA"
-QUOTA_MODE_OFF = "off"
-QUOTA_MODE_CROSS = "cross"
-_QUOTA_MODES = (QUOTA_MODE_OFF, QUOTA_MODE_CROSS)
-
-# 基础修订额度（与 workflow.MAX_REVISE_CLASS1/MAX_REVISE_CLASS2 一致；为避免环依赖在此镜像，
-# 由 test/test_draw_budget.py 断言两者同步，主链接线时必须把原始 base 传进 quota_limit）。
-BASE_REVISE_LIMITS = {"class1": 2, "class2": 2}
-QUOTA_CROSS_TRIGGER = 1    # 另一类「已接受修订」达到该次数才给本类 +1
-QUOTA_CROSS_EXTRA = 1      # 交叉额度增量（上限 base+1，不得叠加）
-
 _COORD_RE = re.compile(r"\(x=-?\d+,y=-?\d+,z=-?\d+\)")
 _OP_RE = re.compile(r"算子#([0-9A-Za-z.]+)")
 
@@ -59,98 +41,6 @@ def dynamic_draw_enabled():
     """动态第 4 次画图请求开关：默认开，off/0/false/no 关闭（与其它开关语义一致）。"""
     raw = (os.environ.get(ENV_DYNAMIC_DRAW) or "").strip().lower()
     return raw not in _DISABLED_VALUES
-
-
-def dynamic_quota_mode():
-    """动态额度开关：只读 env LEGOGOD_DYNAMIC_QUOTA，默认 "off"，非法值按 "off"。"""
-    raw = (os.environ.get(ENV_DYNAMIC_QUOTA) or "").strip().lower()
-    return raw if raw in _QUOTA_MODES else QUOTA_MODE_OFF
-
-
-def _class_accepted(chain, cls):
-    """该类已接受的修订次数（chain.counts["revise_class1"/"revise_class2"]，纯读取）。"""
-    counts = getattr(chain, "counts", None)
-    if not isinstance(counts, dict):
-        return 0
-    try:
-        return max(0, int(counts.get(f"revise_{cls}") or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
-def _extra_quota_allowed(chain):
-    """额外额度只在未取消、且仍有模型调用余量时发放（不改变既有取消/截止语义）。"""
-    cancel = getattr(chain, "cancel", None)
-    if cancel is not None:
-        try:
-            if cancel.is_set():
-                return False
-        except AttributeError:
-            pass
-    remaining = getattr(chain, "remaining_model", None)
-    if callable(remaining):
-        try:
-            if float(remaining()) <= 0:
-                return False
-        except (TypeError, ValueError):
-            pass
-    return True
-
-
-def quota_limit(chain, cls, base):
-    """某一类修订的「已接受修订次数」额度（纯读取，不改状态）。
-
-    固定模式（默认/非法 env/非 class1/class2）原样返回 base；
-    cross 模式：另一类已接受修订 ≥QUOTA_CROSS_TRIGGER 且未取消/未到模型截止时返回 base+1，
-    否则返回 base——上限恒为 base+1，不随已用次数继续放大。
-    注意：本函数只放宽已接受修订次数，**不得**用于放大单次修订阶段的请求槽位或墙钟/取消
-    上限；接线方必须把主链原始 base（workflow.MAX_REVISE_CLASS1/2）传入，不得传已放大值。
-    """
-    base = int(base)
-    if cls not in BASE_REVISE_LIMITS or dynamic_quota_mode() != QUOTA_MODE_CROSS:
-        return base
-    other = "class2" if cls == "class1" else "class1"
-    if _class_accepted(chain, other) >= QUOTA_CROSS_TRIGGER and _extra_quota_allowed(chain):
-        return base + QUOTA_CROSS_EXTRA
-    return base
-
-
-def _requests_map(chain):
-    """真实请求数记录（主链由 _count_requests 写入 chain.quota_requests）。"""
-    mapping = getattr(chain, "quota_requests", None)
-    return mapping if isinstance(mapping, dict) else None
-
-
-def quota_state(chain):
-    """额度审计快照（纯读取，供运行记录）：模式 + 每类 {limit, accepted, requests}。
-
-    accepted 取 chain.counts["revise_class1"/"revise_class2"]；
-    requests 取 chain.quota_requests（真实 HTTP 请求数），缺失时以已接受修订数作下界
-    （每次已接受修订至少发出一次真实请求）。
-    """
-    mode = dynamic_quota_mode()
-    bases = dict(BASE_REVISE_LIMITS)
-    override = getattr(chain, "revise_base_limits", None)
-    if isinstance(override, dict):
-        for cls in bases:
-            try:
-                bases[cls] = int(override.get(cls, bases[cls]))
-            except (TypeError, ValueError):
-                pass
-    requests_map = _requests_map(chain)
-    state = {"mode": mode}
-    for cls in ("class1", "class2"):
-        accepted = _class_accepted(chain, cls)
-        requests = accepted
-        if isinstance(requests_map, dict):
-            try:
-                requests = max(0, int(requests_map.get(cls) or 0))
-            except (TypeError, ValueError):
-                requests = 0
-            requests = max(requests, accepted)  # 已接受修订至少对应一次真实请求
-        state[cls] = {"limit": quota_limit(chain, cls, bases[cls]),
-                      "accepted": accepted, "requests": requests}
-    return state
 
 
 def complexity_votes(required_parts, surface_parts, op_count, voxels, fidelity):
@@ -215,9 +105,6 @@ def progress_between(prev, cur):
         return "failed_parts_down"
     if cur.get("invalidOpCount", 0) < prev.get("invalidOpCount", 0):
         return "invalid_ops_down"
-    if (cur.get("contractErrorCount") is not None and prev.get("contractErrorCount") is not None
-            and cur.get("contractErrorCount", 0) < prev.get("contractErrorCount", 0)):
-        return "contract_violations_down"
     return None
 
 

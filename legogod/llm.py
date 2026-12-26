@@ -315,7 +315,7 @@ def _current_protocol():
 
 def _chat_impl(messages, max_tokens=16384, temperature=0.2, timeout=600, verbose=True,
                on_progress=None, deadline=None, reasoning_effort=None, on_reasoning=None,
-               model=None):
+               model=None, disable_thinking=False):
     """对话补全。返回 {"content", "reasoning_content", "finish", "requests"}。
 
     - on_progress(text_so_far, elapsed_s)：流式期间的节流回调（约 1s 一次）；
@@ -335,6 +335,8 @@ def _chat_impl(messages, max_tokens=16384, temperature=0.2, timeout=600, verbose
             "max_tokens": max_tokens, "temperature": temperature}
     if reasoning_effort:
         body["reasoning_effort"] = reasoning_effort
+    if disable_thinking and _current_protocol() == llm_anthropic.PROTO_OPENAI and "deepseek" in body["model"].lower():
+        body["thinking"] = {"type": "disabled"}
     eff_timeout = min(timeout, rem) if rem is not None else timeout
     if on_progress is not None or on_reasoning is not None:
         try:
@@ -363,7 +365,7 @@ def _chat_impl(messages, max_tokens=16384, temperature=0.2, timeout=600, verbose
 
 def chat(messages, max_tokens=16384, temperature=0.2, timeout=600, verbose=True,
          on_progress=None, deadline=None, reasoning_effort=None, on_reasoning=None,
-         model=None):
+         model=None, disable_thinking=False):
     """对话补全。返回 {"content", "reasoning_content", "finish", "requests"}。
 
     与 _chat_impl 行为完全一致，额外在启用观测（usage_reset 之后）的线程里
@@ -377,7 +379,8 @@ def chat(messages, max_tokens=16384, temperature=0.2, timeout=600, verbose=True,
         res = _chat_impl(messages, max_tokens=max_tokens, temperature=temperature,
                          timeout=timeout, verbose=verbose, on_progress=on_progress,
                          deadline=deadline, reasoning_effort=reasoning_effort,
-                         on_reasoning=on_reasoning, model=model)
+                         on_reasoning=on_reasoning, model=model,
+                         **({"disable_thinking": True} if disable_thinking else {}))
     except BaseException as exc:
         if tracking:
             _append_call({

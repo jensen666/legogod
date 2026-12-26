@@ -90,11 +90,7 @@ def case_env_snapshot():
         snap["worktreeDirty"] = bool(out.stdout.strip()) if out.returncode == 0 else None
     except Exception as exc:  # noqa: BLE001
         notes.append(f"工作区状态读取失败：{type(exc).__name__}: {exc}")
-    try:
-        from legogod.geometry_contract import contract_enabled
-        snap["geometryContract"] = "on" if contract_enabled() else "off"
-    except Exception as exc:  # noqa: BLE001
-        notes.append(f"几何契约开关读取失败：{type(exc).__name__}: {exc}")
+    snap["geometryContract"] = "off"  # Historical A/B field; no longer a production gate.
     try:
         from legogod.scale_detail import enabled as scale_detail_enabled
         snap["scaleDetailRunnerEnv"] = "on" if scale_detail_enabled() else "off"

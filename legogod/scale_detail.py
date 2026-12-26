@@ -2,8 +2,7 @@
 # 目标规模造型精细化的生产接入层（快速/高保真共用）
 #
 # 作用（依据 2026-12-17 规模精细化需求 §三）：
-#   1. 开关 LEGOGOD_SCALE_DETAIL（默认关；本轮门槛全部通过前不默认启用，
-#      关闭时完整回退旧行为，保留回退方式）；
+#   1. 快速模式按需求原文中的块数自动启用，未指定目标时不干预；
 #   2. 目标块数 N 一律以**需求原文**为准（模型自报的 targetBlocks 只用于交叉校验，
 #      不能用来下调达标基准；需求 §三.1）；
 #   3. 规划阶段：按同类几何实测标定反推体素量级与网格分配，把主体比例与关键部位
@@ -25,10 +24,12 @@ _ON_VALUES = ("1", "on", "true", "yes")
 _MAX_CHECKS = 40
 
 
-def enabled():
-    """是否启用目标规模规划与画稿校验（默认关；显式开启才改变行为）。"""
+def enabled(chain=None):
+    """按当前任务选择，保留跑批工具的显式单变量对照。"""
     raw = (os.environ.get(ENV_SCALE_DETAIL) or "").strip().lower()
-    return raw in _ON_VALUES
+    if raw in _ON_VALUES or raw in ("0", "off", "false", "no"):
+        return raw in _ON_VALUES
+    return getattr(chain, "mode", None) == "fast" and target_blocks_for(chain) is not None
 
 
 def _emit(chain, kind, text):
@@ -252,7 +253,7 @@ def prepare_plan(chain):
     chain.scale_plan_gaps = []
     chain.scale_quotas = []
     chain.scale_subject = None
-    if not enabled():
+    if not enabled(chain):
         return ""
     try:
         text = plan_guidance(chain)
@@ -271,7 +272,7 @@ def prepare_plan(chain):
 
 def check_plan(chain, args):
     """规划一致性检查（只在开关开启且需求原文给出目标块数时生效）。"""
-    if not enabled():
+    if not enabled(chain):
         return []
     try:
         n = target_blocks_for(chain)
@@ -287,7 +288,7 @@ def check_plan(chain, args):
 
 def after_plan(chain, plan):
     """规划完成后记录规模规划摘要（只记录，不阻断）。"""
-    if not enabled():
+    if not enabled(chain):
         return []
     try:
         n = target_blocks_for(chain)
@@ -341,7 +342,7 @@ def after_plan(chain, plan):
 
 def draw_guidance(chain):
     """造型阶段引导文本（按规划声明的主体/附属部件与主体形态落地；关闭时为空串）。"""
-    if not enabled():
+    if not enabled(chain):
         return ""
     n = target_blocks_for(chain)
     if not n:
@@ -428,7 +429,7 @@ def evaluate_candidate(chain, model, *, stage="draw", parts=None, assignment=Non
     「按通过处理」放行——无法确认体量合规时不得把候选当作合规模型提交
     （需求 §三.1/§三.3：块数是设计目标，不得靠放大体量凑数）。
     """
-    if not enabled():
+    if not enabled(chain):
         return None, None
     try:
         n = target_blocks_for(chain)

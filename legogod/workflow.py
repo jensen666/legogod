@@ -11,7 +11,6 @@ import time
 import uuid
 
 from . import design_contract as dc
-from . import draw_budget as dbudget
 from . import fallback as fb
 from . import llm
 from . import part_binding as pb
@@ -100,7 +99,6 @@ class _Chain:
         self.shape_plan_gaps = []    # 规划未覆盖的义务（仅提示）
         self.obligation_checks = []  # 画稿/修订的义务检查记录（诊断用）
         self.shape_quality = None    # 最近一次通过/接受的义务检查结果
-        self.contract_checks = []   # 几何契约检查记录（默认关，启用后每次检查落一条）
         self.last_compile_reject = None
         self.draft = None           # 编译通过但门禁未过的候选草稿（r000 基线）
         self.best_draft = None      # 历史最佳草稿（门禁错误最少）：预算耗尽降级用最佳而非最新
@@ -373,11 +371,7 @@ class _Chain:
         return [], warns
 
     def _record_parts(self):
-        self.model["parts"] = [{
-            "id": p["id"], "name": p["name"], "required": p["required"], "source": p["source"],
-            "role": p.get("role") or "solid", "voxels": len(p["cells"]),
-            "boxes": p["boxes"], "coreCells": dc.cells_to_lists(p["core_cells"], cap=10000),
-        } for p in self.parts_norm]
+        self.model["parts"] = pb.model_parts(self.parts_norm)
 
     def _version_design(self, note="", cause=None):
         return wa.version_design(self, ARTIFACTS_DIR, note=note, cause=cause)
@@ -394,21 +388,9 @@ class _Chain:
         self.emit("info", f"防删除核心已冻结：{len(self.frozen_cells)} 格")
 
     def _apply_revision(self, cls, failure):
-        """执行一次有界修订；class1/class2 额度走 draw_budget.quota_limit（F.1，默认 fixed）。"""
-        base = {"class1": MAX_REVISE_CLASS1, "class2": MAX_REVISE_CLASS2,
-                "visual": MAX_REVISE_VISUAL}[cls]
-        limit, quota_fn = base, getattr(dbudget, "quota_limit", None)
-        if cls in ("class1", "class2") and self.remaining_model() >= REVISE_GATE_S:
-            self.check_cancel()
-            if callable(quota_fn):
-                try:
-                    limit = int(quota_fn(self, cls, base))
-                except Exception:  # noqa: BLE001 - 额度接口异常回退基础额度
-                    limit = base
-        budgets = {"class1": limit if cls == "class1" else MAX_REVISE_CLASS1,
-                   "class2": limit if cls == "class2" else MAX_REVISE_CLASS2,
-                   "visual": MAX_REVISE_VISUAL}
-        self.quota_limits[cls] = limit
+        """各类修订独立计数，不能相互追加额度。"""
+        self.check_cancel()
+        budgets = dict(self.quota_limits, visual=MAX_REVISE_VISUAL)
         try:
             return wph.apply_revision(self, cls, failure, budgets, REVISE_GATE_S,
                                       MAX_REVISE_OPS, MAX_REVISE_COLOR_OPS, GenerationFailure)
@@ -457,7 +439,7 @@ class _Chain:
         """
         try:
             from . import scale_detail
-            if not scale_detail.enabled():
+            if not scale_detail.enabled(self):
                 return None
             return scale_detail.target_blocks_for(self)
         except Exception:  # noqa: BLE001 - 目标解析失败不得影响求解
@@ -484,6 +466,13 @@ class _Chain:
 
     def run(self):
         try:
+            if getattr(self, "component_engine", False):
+                from .component_engine import attempt
+                candidate = attempt(self, CancelledError)
+                if candidate is not None:
+                    self._version_design(note="部件组合通过统一校验")
+                    self._freeze_cores()
+                    return self._finish_success(candidate)
             wph.plan_and_draw(self)
             self._version_design(note="部位绑定通过")
             kept = fb.run_front_order(self)  # D.2 前置顺序：视觉前只读预检/class1（不冻结核心）
@@ -504,7 +493,7 @@ class _Chain:
 
 def run_generation(desc, interactive=False, log=None, cancel=None, deadline_s=TOTAL_BUDGET_S,
                    mode="fast", chat_fn=None, review_fn=None, solve_fn=None, clock=time.monotonic,
-                   review_context=None, shape_route="A"):
+                   review_context=None, shape_route="A", component_engine=True):
     """固定生成主链。review_context 只注入手动重试；自动快速保底不传，始终全新运行。"""
     cancel = cancel or threading.Event()
     llm.usage_reset()
@@ -512,6 +501,9 @@ def run_generation(desc, interactive=False, log=None, cancel=None, deadline_s=TO
                    deadline_s=deadline_s, chat_fn=chat_fn, review_fn=review_fn,
                    solve_fn=solve_fn, interactive=interactive, review_context=review_context)
     chain.shape_route = obs.resolve_route(shape_route) or obs.DEFAULT_ROUTE
+    # Paired benchmarks can request the standard planner for the control arm.
+    chain.component_engine = (component_engine is not False and mode == "fast" and
+                              chain.shape_route == "A" and not review_context and not interactive)
     result = {"ok": False, "error": None, "mode": mode, "run_id": chain.run_id, "deadline_s": deadline_s}
     status = "error"
     try:
