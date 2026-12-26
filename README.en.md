@@ -103,7 +103,8 @@ revision quota, or time limit are added. Set `LEGOGOD_SHAPE_IMPROVE=off` to rest
 The default vertical layer limit is 32: adjust it with `LEGOGOD_MAX_LAYERS` (valid 2–32; set `14` to restore the old 14-layer baseline).
 Only vertical layers are relaxed; the horizontal span and total voxel limits are unchanged.
 
-Target-block scale refinement (`LEGOGOD_SCALE_DETAIL`: deriving a voxel budget from "target about N bricks", planning main parts and attachments separately, and choosing tiling candidates within the target band) is implemented but **off by default**; it will not be enabled by default until full acceptance passes. Set it to `on` to try it. Set these variables before starting the service.
+In fast mode, standard automatic jobs try assembling components first. If the design fails validation, the regular planner takes over with the remaining time.
+Include `目标约 180 块` (about 180 bricks) in the description to enable target-aware planning automatically. No environment variable is needed. Component designs must use 70% to 130% of the target brick count for direct delivery. The regular planner favors designs near the target but does not guarantee an exact count.
 
 ## Web and Android
 
